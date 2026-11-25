@@ -1,0 +1,2070 @@
+//! The settings window — the Windows counterpart of
+//! `SettingsView.swift` / `SettingsWindow.swift`: a classic top-level
+//! window with grouped native controls.
+//!
+//! Layout (single window, 460×310, seven tabs via `SysTabControl32`;
+//! compact per-tab rows, group boxes sized to their content):
+//!
+//! - **Pointer** tab: style combo (built-ins + custom hands,
+//!   "current" marked), pointer-size trackbar (0.08…0.20, step 0.01,
+//!   reference default 0.13), "Show shadow" checkbox, "Show ink button
+//!   in the toolbar" checkbox (reference `showInkButton`).
+//! - **Ink** tab: colour combo ("Match the pointer" + 8 fixed
+//!   colours), fade combo ("Keep" = 0, "3 s", "6 s", "10 s").
+//! - **Sound** tab: tap-sound combo (thock/click/pop/wood/boop/
+//!   squeak), "Hand styles" checkbox, "Laser dot" checkbox.
+//! - **Hotkeys** tab: interact-key combo (Alt/Win/Ctrl/Off),
+//!   "While holding, keep the hand" checkbox (reference
+//!   `interactKeepsHand`, visible only while the interact key is on),
+//!   and the two reassignable shortcut recorders — "Turn the pointer
+//!   on or off" and "Clear the drawing" buttons capture a key chord
+//!   (Ctrl/Alt/Win/Shift + letter/digit/F1–F12; Esc cancels), the app
+//!   re-registers atomically (both-or-none, rollback + error line).
+//! - **Toolbar** tab: a listbox of every style (pinned
+//!   entries carry a "● "); clicking an entry pins/unpins it
+//!   (insert before the trailing laser, max 8, empty → defaults),
+//!   plus a "Reset to defaults" button.
+//! - **Hands** tab: the custom-hands listbox, "Make your own…"
+//!   (PNG open dialog → `custom_hands::add` import pipeline) and
+//!   "Remove" (deletes the selected hand; the app falls back to
+//!   lavender when it was the current style).
+//! - **General** tab: "Start TinyHands when I log in" (HKCU Run
+//!   key, reference `launchAtLogin`), the render-mode combo
+//!   ("overlay" GDI+ layered window / "capture" D3D11/D2D flip swap
+//!   chain — reference settings had it, the port now exposes the
+//!   control too), a "Getting started…" button that re-opens the
+//!   first-start wizard (reference welcome sheet), the about lines
+//!   (version from `CARGO_PKG_VERSION`, MIT license, original-app
+//!   reference) and a "Reset settings" button.
+//!
+//! Tab switching: the controls stay children of the settings window
+//! (so control notifications keep reaching the window's WndProc);
+//! each tab owns a list of its controls, shown/hidden when the tab
+//! selection changes. The `TCN_SELCHANGE` notification is NOT
+//! delivered by this display session's windowing layer (probe:
+//! `src/bin/tabmode_probe.rs`) — so `poll_changes()` polls
+//! `TCM_GETCURSEL` instead and re-applies the per-tab visibility on
+//! change. The crate's `TCM_*` constants (0x1300 base) are the values
+//! this session's comctl32 honors (same probe). Tab labels are
+//! inserted with the crate 7-field `TCITEMW` (extended layout,
+//! `cchTextMax = len`): this session's comctl32 reads that layout —
+//! the classic 5-field struct with `cch = 0` stored no text (blank
+//! labels) and with `cch > 0` crashed the control (probe:
+//! `src/bin/settingsprobe3.rs`, `src/bin/settingsprobe4.rs`).
+//!
+//! Changes are reported live: the child controls post to the settings
+//! window's WndProc, which translates them into `SettingsChange`
+//! values queued for the app's `poll_changes()`. The window is
+//! activated when opened (it may steal focus — the reference does the
+//! same: opening settings deactivates the pointer via `exit()`).
+//!
+//! `InitCommonControlsEx` is called once before creating the window
+//! (TrackBar). Window class is registered lazily via a `Once` guard.
+//!
+//! NOTE (windows-rs 0.61.3): `SS_LEFT` (the default static style, 0),
+//! `TBM_GETPOS` (1028), `TBS_ENABLE` (1), `BM_GETCHECK` (240), the
+//! trackbar notifications `TBH_TRACKING` (3) /
+//! `TBSCHEMCHANGETRACKING` (6) and `LBN_SELCHANGE` (1) are not bound by
+//! the crate — this module keeps the documented winuser.h/comctl32
+//! values as local constants. For combo and listbox notifications the
+//! WM_COMMAND lparam is the control's own handle (not the control
+//! id), so the WndProc identifies the control by the handles
+//! registered in the static child registry.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, Mutex, Once};
+
+use windows::core::{BOOL, PWSTR, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, INITCOMMONCONTROLSEX_ICC,
+    InitCommonControlsEx, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TCM_GETCURSEL,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TAB_CONTROL_ITEM_STATE, TCIF_TEXT, TCITEMW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETITEMHEIGHT, CB_RESETCONTENT,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetWindowRect, HMENU,
+    HWND_TOPMOST, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTOPINDEX,
+    LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX,
+    LBS_HASSTRINGS, LBS_NOTIFY, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow,
+    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_DRAWFRAME, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, WS_BORDER,
+    WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_KEYDOWN,
+};
+
+use crate::custom_hands;
+use crate::gdiplus::GdiPlus;
+use crate::hotkeys;
+use crate::styles;
+use crate::types::Rect;
+
+/// One user-initiated settings change, queued for the app.
+pub enum SettingsChange {
+    Style(String),
+    PointerSize(f32),
+    ShowShadow(bool),
+    /// "Show ink button in the toolbar" (reference `showInkButton`).
+    ShowInkButton(bool),
+    FadeSeconds(i32),
+    InkChoice(String),
+    /// Overlay rendering mode: "overlay" (GDI+ layered window) or
+    /// "capture" (D3D11/D2D flip swap chain, live DWM background).
+    RenderMode(String),
+    SoundChoice(String),
+    SoundHands(bool),
+    SoundLaser(bool),
+    InteractKey(String),
+    /// "While holding, keep the hand" (reference `interactKeepsHand`).
+    InteractKeepsHand(bool),
+    /// Draw-key modifier ("shift" | "ctrl" | "win" | "none").
+    DrawKey(String),
+    /// "Start TinyHands when I log in" (reference `launchAtLogin`).
+    LaunchAtLogin(bool),
+    /// A new toggle-pairing shortcut was recorded.
+    ToggleShortcut(Vec<String>),
+    /// A new clear-drawing shortcut was recorded.
+    ClearShortcut(Vec<String>),
+    /// A style was toggled in the pin listbox.
+    PinToggled(String),
+    /// "Reset to defaults" in the pin group.
+    PinReset,
+    /// A custom hand was imported (PNG + index written by the
+    /// settings window; the app pins + adopts it).
+    CustomHandAdded {
+        id: String,
+        name: String,
+        ink: u32,
+    },
+    /// A custom hand was removed from the list.
+    CustomHandRemove(String),
+    /// "Reset settings" pressed (the app applies `Prefs::reset`).
+    Reset,
+    /// "Getting started…" pressed — the app opens the wizard.
+    OpenHelp,
+    /// The window was closed by the user (X button or Close).
+    Close,
+}
+
+/// The rendered state of the settings window (filled from Prefs +
+/// the custom-hands index).
+#[derive(Debug, Clone)]
+pub struct SettingsState {
+    pub style_ids: Vec<String>,
+    pub style_titles: Vec<String>,
+    pub current_style: String,
+    pub pointer_size: f32,
+    pub show_shadow: bool,
+    pub show_ink_button: bool,
+    pub fade_seconds: i32,
+    pub ink_choice: String,
+    pub sound_choice: String,
+    pub sound_hands: bool,
+    pub sound_laser: bool,
+    pub interact_key: String,
+    pub interact_keeps_hand: bool,
+    /// Draw-key modifier: "shift" | "ctrl" | "win" | "none".
+    pub draw_key: String,
+    pub launch_at_login: bool,
+    /// Overlay render mode: "overlay" (GDI+ layered window) or
+    /// "capture" (D3D11/D2D flip swap chain, live DWM background).
+    pub render_mode: String,
+    /// Display string for the toggle shortcut (e.g. "Ctrl+Alt+H").
+    pub toggle_label: String,
+    /// Display string for the clear shortcut (e.g. "Ctrl+Alt+X").
+    pub clear_label: String,
+    /// Last shortcut (de)registration failure (shown in red text).
+    pub shortcut_error: Option<String>,
+    /// Pinned style ids (toolbar order).
+    pub pinned: Vec<String>,
+    /// Custom hands as (id, name) pairs, display order.
+    pub custom_styles: Vec<(String, String)>,
+}
+
+/// The settings window (created once per app run, hidden until `open`).
+pub struct Settings {
+    hwnd: HWND,
+    _screen: Rect,
+    open: bool,
+    tab: HWND,
+    /// Last tab selection applied (poll_tab re-applies on change).
+    last_tab: i32,
+    /// Index (0–6, `poll_open_lists` order) of the combo whose
+    /// dropdown list is open; -1 = none.
+    open_combo: i32,
+    /// Geometry of the open dropdown list (`None` while none is open).
+    open_list: Option<OpenList>,
+    /// Accumulated wheel delta for the open list (one step per ±120).
+    wheel_acc: i32,
+    /// Interact key active (drives the "while holding" row together
+    /// with the tab state).
+    interact_on: bool,
+    /// Per-tab control lists (padded with invalid handles).
+    tab_controls: [[HWND; TAB_MAX_CONTROLS]; TAB_COUNT],
+    tab_counts: [i32; TAB_COUNT],
+    style_combo: HWND,
+    size_track: HWND,
+    shadow_check: HWND,
+    inkbtn_check: HWND,
+    _pointer_group: HWND,
+    _colour_static: HWND,
+    ink_combo: HWND,
+    fade_combo: HWND,
+    draw_combo: HWND,
+    _fade_static: HWND,
+    _draw_static: HWND,
+    _ink_group: HWND,
+    sound_combo: HWND,
+    hands_check: HWND,
+    laser_check: HWND,
+    _sound_group: HWND,
+    interact_combo: HWND,
+    keepshand_check: HWND,
+    toggle_btn: HWND,
+    clear_btn: HWND,
+    _hotkeys_group: HWND,
+    login_check: HWND,
+    /// Render-mode combo ("overlay" / "capture"); synced in
+    /// `update_state` after a render-mode change.
+    render_combo: HWND,
+    _render_static: HWND,
+    _help_btn: HWND,
+    pin_list: HWND,
+    _pin_reset_btn: HWND,
+    _pin_hint_static: HWND,
+    _toolbar_group: HWND,
+    hands_list: HWND,
+    _add_hand: HWND,
+    _remove_hand: HWND,
+    _hands_group: HWND,
+    toggle_label_static: HWND,
+    clear_label_static: HWND,
+    shortcut_error_static: HWND,
+    _hands_error_static: HWND,
+    _about_static: HWND,
+    _license_static: HWND,
+    _reference_static: HWND,
+    _reset_btn: HWND,
+    _general_group: HWND,
+}
+
+const CLASS_NAME: &str = "TinyHandsSettings";
+const WINDOW_TITLE: &str = "TinyHands Settings";
+const WIN_W: i32 = 460;
+const WIN_H: i32 = 310;
+
+/// Tab order + the Hotkeys tab index (drives the "while holding" row).
+const TAB_COUNT: usize = 7;
+const TAB_HOTKEYS: i32 = 3;
+/// Max controls on one tab (General tab); lists are padded to this.
+const TAB_MAX_CONTROLS: usize = 10;
+
+/// Tab labels (tab order).
+const TAB_LABELS: [&str; TAB_COUNT] = [
+    "Pointer", "Ink", "Sound", "Hotkeys", "Toolbar", "Hands", "General",
+];
+
+// Control ids (the CreateWindowExW `hmenu` parameter doubles as the
+// control id for child windows).
+const ID_STYLE_COMBO: u16 = 101;
+const ID_SIZE_TRACK: u16 = 102;
+const ID_SHADOW_CHECK: u16 = 103;
+const ID_INK_COMBO: u16 = 104;
+const ID_FADE_COMBO: u16 = 105;
+const ID_SOUND_COMBO: u16 = 106;
+const ID_HANDS_CHECK: u16 = 107;
+const ID_LASER_CHECK: u16 = 108;
+const ID_INTERACT_COMBO: u16 = 109;
+const ID_RESET_BTN: u16 = 110;
+const ID_INKBTN_CHECK: u16 = 111;
+const ID_KEEPHAND_CHECK: u16 = 112;
+const ID_TOGGLE_BTN: u16 = 113;
+const ID_CLEAR_BTN: u16 = 114;
+const ID_LOGIN_CHECK: u16 = 115;
+const ID_PIN_LIST: u16 = 116;
+const ID_HANDS_LIST: u16 = 117;
+const ID_ADD_HAND: u16 = 118;
+const ID_REMOVE_HAND: u16 = 119;
+const ID_PIN_RESET: u16 = 120;
+const ID_RENDER_COMBO: u16 = 121;
+const ID_HELP_BTN: u16 = 122;
+const ID_DRAW_KEY_COMBO: u16 = 123;
+
+const WM_COMMAND: u32 = 0x0111;
+
+// Not bound in windows-rs 0.61.3 — documented winuser.h/comctl32 values
+// (see the module note).
+const SS_LEFT: u32 = 0;
+const TBM_GETPOS: u32 = 1028;
+const TBS_ENABLE: u32 = 1;
+const TBH_TRACKING: u32 = 3;
+const TBSCHEMCHANGETRACKING: u32 = 6;
+const BM_GETCHECK: u32 = 240;
+const LBN_SELCHANGE: u32 = 1;
+
+/// All child control handles (the WndProc has no `self`; it identifies
+/// combos/listboxes by handle, and reads state through these handles).
+// Handles are stored as raw `isize` so the registry can live in a
+// process-wide `static` (`HWND` wraps a raw pointer and is not `Send`).
+struct ChildRegistry {
+    style_combo: isize,
+    size_track: isize,
+    shadow_check: isize,
+    inkbtn_check: isize,
+    ink_combo: isize,
+    fade_combo: isize,
+    draw_combo: isize,
+    sound_combo: isize,
+    hands_check: isize,
+    laser_check: isize,
+    interact_combo: isize,
+    keepshand_check: isize,
+    toggle_btn: isize,
+    clear_btn: isize,
+    login_check: isize,
+    pin_list: isize,
+    _pin_reset_btn: isize,
+    hands_list: isize,
+    add_hand: isize,
+    _remove_hand: isize,
+    render_combo: isize,
+    _help_btn: isize,
+    _toggle_label_static: isize,
+    _clear_label_static: isize,
+    _shortcut_error_static: isize,
+    hands_error_static: isize,
+    _reset_btn: isize,
+}
+
+/// WndProc → app: the translated settings changes.
+static CHANGES: Mutex<Vec<SettingsChange>> = Mutex::new(Vec::new());
+/// The live child controls (registered in `create`, cleared in `Drop`).
+static REGISTRY: Mutex<Option<ChildRegistry>> = Mutex::new(None);
+/// Control id → option ids (combo/listbox order), for the
+/// CBN_SELCHANGE / LBN_SELCHANGE → `SettingsChange` translation.
+static COMBO_OPTIONS: LazyLock<Mutex<HashMap<u16, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Shortcut recording in flight: 0 = idle, 1 = toggle, 2 = clear.
+static RECORDING: AtomicU8 = AtomicU8::new(0);
+/// The last accepted shortcut labels (restores the recorder button
+/// text after an Esc cancel, before the app's update_state lands).
+static SHORTCUT_LABELS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn hinstance() -> std::io::Result<HINSTANCE> {
+    unsafe { GetModuleHandleW(PCWSTR(std::ptr::null())) }
+        .map(|m| HINSTANCE(m.0))
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("GetModuleHandleW failed: {e:?}"),
+            )
+        })
+}
+
+/// `InitCommonControlsEx` once per process (TrackBar needs it).
+fn ensure_init() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            // TrackBar (bar) + the SysTabControl32 tab class.
+            dwICC: INITCOMMONCONTROLSEX_ICC(ICC_BAR_CLASSES.0 | ICC_TAB_CLASSES.0),
+        };
+        let _ = unsafe { InitCommonControlsEx(std::ptr::addr_of!(icc)) };
+    });
+}
+
+/// Register the settings window class once per process.
+fn ensure_class() -> std::io::Result<()> {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let instance = hinstance().expect("module handle for the running process");
+        let class = wide(CLASS_NAME);
+        let mut wc = WNDCLASSW::default();
+        wc.lpfnWndProc = Some(settings_wnd_proc);
+        wc.hInstance = instance;
+        // The class background must be a real brush: with `NULL`
+        // (the `default()`) `DefWindowProcW`'s `WM_ERASEBKGND` erases
+        // nothing, so hiding one tab's controls (`SW_HIDE`) leaves the
+        // previous tab's pixels behind — ghost controls bleed through
+        // the newly shown tab (verified by screenshot + tabdump).
+        // `COLOR_BTNFACE` is the standard dialog-face colour.
+        wc.hbrBackground = unsafe { GetSysColorBrush(COLOR_BTNFACE) };
+        wc.lpszClassName = PCWSTR(class.as_ptr());
+        let atom = unsafe { RegisterClassW(std::ptr::addr_of!(wc)) };
+        if atom == 0 {
+            panic!("RegisterClassW failed for {CLASS_NAME}");
+        }
+    });
+    Ok(())
+}
+
+/// Push one translated change into the app queue.
+fn push_change(change: SettingsChange) {
+    if let Ok(mut q) = CHANGES.lock() {
+        q.push(change);
+    }
+}
+
+fn hwin(v: isize) -> HWND {
+    HWND(v as *mut core::ffi::c_void)
+}
+
+fn option_ids(id: u16) -> Option<Vec<String>> {
+    COMBO_OPTIONS.lock().ok()?.get(&id).cloned()
+}
+
+/// CBN_SELCHANGE (combo) / LBN_SELCHANGE (listbox): `idx` is the
+/// selected row; the control is identified by `id`.
+fn push_option_change(id: u16, idx: usize) {
+    let change = if id == ID_FADE_COMBO {
+        // The fade combo's rows are the fixed FADE_CHOICES (not
+        // registered in COMBO_OPTIONS).
+        styles::FADE_CHOICES.get(idx).copied().map(SettingsChange::FadeSeconds)
+    } else if id == ID_PIN_LIST {
+        option_ids(id)
+            .and_then(|l| l.get(idx).cloned())
+            .map(SettingsChange::PinToggled)
+    } else if id == ID_HANDS_LIST {
+        None // selection is read on the Remove click
+    } else {
+        option_ids(id).and_then(|l| l.get(idx).cloned()).map(|v| match id {
+            ID_STYLE_COMBO => SettingsChange::Style(v),
+            ID_INK_COMBO => SettingsChange::InkChoice(v),
+            ID_SOUND_COMBO => SettingsChange::SoundChoice(v),
+            ID_RENDER_COMBO => SettingsChange::RenderMode(v),
+            _ => SettingsChange::InteractKey(v),
+        })
+    };
+    if let Some(c) = change {
+        push_change(c);
+    }
+}
+
+/// BN_CLICKED (checkbox): read the new state from the control and push
+/// the matching change.
+fn push_check_state(check: HWND, make: fn(bool) -> SettingsChange) {
+    let on = unsafe { SendMessageW(check, BM_GETCHECK, None, None) }.0 != 0;
+    push_change(make(on));
+}
+
+/// Set a child control's window text.
+fn set_text(control: HWND, text: &str) {
+    let tw = wide(text);
+    let _ = unsafe { SetWindowTextW(control, PCWSTR(tw.as_ptr())) };
+}
+
+/// Begin capturing a key chord for one of the recorders. `btn` is the
+/// recorder button, `hwnd` the settings window itself. (No `REGISTRY`
+/// lock here: the `WM_COMMAND` dispatch that calls it already holds
+/// that mutex, which is not re-entrant.)
+fn begin_recording(which: u8, btn: HWND, hwnd: HWND) {
+    RECORDING.store(which, Ordering::SeqCst);
+    set_text(btn, "Press keys… (Esc to cancel)");
+    // Move focus to the top-level window so the key chords arrive at
+    // THIS window proc (a focused button would swallow them).
+    // `SetFocus(None)` is a no-op here (NULL is not a valid focus
+    // target), so the settings window's own handle is required.
+    let _ = unsafe { SetFocus(Some(hwnd)) };
+}
+
+/// A virtual key → chord-key token, or `None` (keep recording).
+fn key_token(vk: u32) -> Option<String> {
+    if (0x41..=0x5A).contains(&vk) {
+        return Some((vk as u8 as char).to_ascii_lowercase().to_string());
+    }
+    if (0x30..=0x39).contains(&vk) {
+        return Some((vk as u8 as char).to_string());
+    }
+    if (0x70..=0x7B).contains(&vk) {
+        return Some(format!("f{}", vk - 0x70 + 1));
+    }
+    None
+}
+
+fn modifier_held(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    // SAFETY: GetAsyncKeyState takes a virtual-key code; no memory is
+    // exchanged. The high bit (0x8000) marks the key as pressed.
+    (unsafe { GetAsyncKeyState(vk.0 as i32) }) as u16 & 0x8000 != 0
+}
+
+/// Restore both recorder buttons from the last accepted labels.
+fn restore_recorder_buttons() {
+    if let (Ok(reg), Ok(labels)) = (REGISTRY.lock(), SHORTCUT_LABELS.lock()) {
+        if let Some(r) = reg.as_ref() {
+            set_text(hwin(r.toggle_btn), &format!("Record: {}", labels.0));
+            set_text(hwin(r.clear_btn), &format!("Record: {}", labels.1));
+        }
+    }
+}
+
+// comdlg32 `GetOpenFileNameW` + `OPENFILENAMEW` (commctrl.h): the
+// `Win32_UI_Controls::Dialogs` module of windows-rs 0.61.3 is not in
+// this build's feature set, so the entry point is declared directly
+// with the same `raw-dylib` link attribute the crate's `link!` macro
+// uses (the `login.rs` advapi32 pattern).
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+
+/// x64 `OPENFILENAMEW` (commctrl.h layout; the `hotkey`/`__align`
+/// union is 8 bytes wide on 64-bit).
+#[repr(C)]
+#[derive(Default)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: *mut core::ffi::c_void,
+    h_instance: *mut core::ffi::c_void,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    n_max_file_title: u32,
+    lpstr_file_title: *mut u16,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    hotkey: u32,
+    _align: u64,
+    lp_custom: isize,
+    flags_ex: u32,
+    lpstr_ofn_title: *const u16,
+    n_cfile_filter: u32,
+    lpstr_defer_load: *const u16,
+    lpstr_alias: *const u16,
+}
+
+#[link(name = "comdlg32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+extern "system" {
+    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+}
+
+/// The PNG open dialog (reference "Make your own…" picker).
+fn pick_png_file(owner: HWND) -> Option<PathBuf> {
+    let mut file = vec![0u16; 260];
+    let filter = wide("PNG images\0*.png\0All files\0*.*\0");
+    let title = wide("Choose a hand image (PNG with a transparent background)");
+    let mut ofn = OpenFileNameW::default();
+    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = owner.0;
+    ofn.lpstr_filter = filter.as_ptr();
+    ofn.lpstr_file = file.as_mut_ptr();
+    ofn.n_max_file = file.len() as u32;
+    ofn.lpstr_title = title.as_ptr();
+    ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    // SAFETY: a fully populated OPENFILENAMEW with a NUL-terminated
+    // file buffer of the declared size.
+    let ok = unsafe { GetOpenFileNameW(std::ptr::addr_of_mut!(ofn)) };
+    if ok == 0 {
+        return None; // cancelled or dialog error
+    }
+    let end = file.iter().position(|&c| c == 0).unwrap_or(file.len() - 1);
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
+}
+
+/// WndProc of the settings window: translate control notifications
+/// into `SettingsChange` values; WM_CLOSE hides (the window stays
+/// alive — the app may reopen it).
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    if msg == WM_CLOSE {
+        push_change(SettingsChange::Close);
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        return LRESULT(0);
+    }
+    if msg == WM_KEYDOWN {
+        // Shortcut recording: capture the chord (or Esc cancel).
+        let recording = RECORDING.load(Ordering::SeqCst);
+        if recording != 0 {
+            let vk = w.0 as u32;
+            if vk == VK_ESCAPE.0 as u32 {
+                RECORDING.store(0, Ordering::SeqCst);
+                restore_recorder_buttons();
+                return LRESULT(0);
+            }
+            if let Some(token) = key_token(vk) {
+                RECORDING.store(0, Ordering::SeqCst);
+                let mut tokens: Vec<String> = Vec::new();
+                if modifier_held(VK_CONTROL) {
+                    tokens.push("ctrl".into());
+                }
+                if modifier_held(VK_MENU) {
+                    tokens.push("alt".into());
+                }
+                if modifier_held(VK_LWIN) {
+                    tokens.push("win".into());
+                }
+                if modifier_held(VK_SHIFT) {
+                    tokens.push("shift".into());
+                }
+                tokens.push(token);
+                // Temporary label; the app's update_state re-syncs
+                // after it accepts (or rolls back) the registration.
+                let label = hotkeys::display_label(&tokens);
+                if let Ok(reg) = REGISTRY.lock() {
+                    if let Some(r) = reg.as_ref() {
+                        if recording == 1 {
+                            set_text(hwin(r.toggle_btn), &format!("Record: {label}"));
+                        } else {
+                            set_text(hwin(r.clear_btn), &format!("Record: {label}"));
+                        }
+                    }
+                }
+                let change = if recording == 1 {
+                    SettingsChange::ToggleShortcut(tokens)
+                } else {
+                    SettingsChange::ClearShortcut(tokens)
+                };
+                push_change(change);
+            }
+            return LRESULT(0); // swallow the key while recording
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    if msg == WM_COMMAND {
+        let notif = ((w.0 >> 16) & 0xFFFF) as u32;
+        // The control id is LOWORD(wparam) for standard
+        // notifications (buttons, checkboxes, trackbar). The lparam
+        // carries the control's own handle — which is how the
+        // combo/listbox rows are identified below — and is not an id.
+        let control_id = (w.0 & 0xFFFF) as u16;
+        if let Ok(reg) = REGISTRY.lock() {
+            if let Some(r) = reg.as_ref() {
+                if notif == CBN_SELCHANGE || notif == LBN_SELCHANGE {
+                    // For combo boxes and listboxes the lparam is the
+                    // control's own handle, not the control id.
+                    let id = if l.0 == r.style_combo {
+                        ID_STYLE_COMBO
+                    } else if l.0 == r.ink_combo {
+                        ID_INK_COMBO
+                    } else if l.0 == r.fade_combo {
+                        ID_FADE_COMBO
+                    } else if l.0 == r.sound_combo {
+                        ID_SOUND_COMBO
+                    } else if l.0 == r.interact_combo {
+                        ID_INTERACT_COMBO
+                    } else if l.0 == r.draw_combo {
+                        ID_DRAW_KEY_COMBO
+                    } else if l.0 == r.render_combo {
+                        ID_RENDER_COMBO
+                    } else if l.0 == r.pin_list {
+                        ID_PIN_LIST
+                    } else if l.0 == r.hands_list {
+                        ID_HANDS_LIST
+                    } else {
+                        0
+                    };
+                    if id != 0 {
+                        // Query both selection messages: CB_GETCURSEL
+                        // (0x0147) is valid on combos, LB_GETCURSEL
+                        // (0x0170) on listboxes — the wrong one
+                        // returns -1.
+                        let cb =
+                            unsafe { SendMessageW(hwin(l.0), CB_GETCURSEL, None, None) }.0 as i32;
+                        let lb =
+                            unsafe { SendMessageW(hwin(l.0), LB_GETCURSEL, None, None) }.0 as i32;
+                        let idx = cb.max(lb);
+                        if idx >= 0 {
+                            push_option_change(id, idx as usize);
+                        }
+                    }
+                } else if notif == TBH_TRACKING || notif == TBSCHEMCHANGETRACKING {
+                    let track = hwin(r.size_track);
+                    let pos = unsafe { SendMessageW(track, TBM_GETPOS, None, None) }.0 as i32;
+                    if pos > 0 {
+                        push_change(SettingsChange::PointerSize(pos as f32 / 100.0));
+                    }
+                } else if notif == BN_CLICKED {
+                    match control_id {
+                        ID_SHADOW_CHECK => {
+                            push_check_state(
+                                hwin(r.shadow_check),
+                                SettingsChange::ShowShadow,
+                            )
+                        }
+                        ID_INKBTN_CHECK => {
+                            push_check_state(
+                                hwin(r.inkbtn_check),
+                                SettingsChange::ShowInkButton,
+                            )
+                        }
+                        ID_HANDS_CHECK => {
+                            push_check_state(
+                                hwin(r.hands_check),
+                                SettingsChange::SoundHands,
+                            )
+                        }
+                        ID_LASER_CHECK => {
+                            push_check_state(
+                                hwin(r.laser_check),
+                                SettingsChange::SoundLaser,
+                            )
+                        }
+                        ID_KEEPHAND_CHECK => {
+                            push_check_state(
+                                hwin(r.keepshand_check),
+                                SettingsChange::InteractKeepsHand,
+                            )
+                        }
+                        ID_LOGIN_CHECK => {
+                            push_check_state(hwin(r.login_check), SettingsChange::LaunchAtLogin)
+                        }
+                        ID_TOGGLE_BTN => begin_recording(1, hwin(r.toggle_btn), hwnd),
+                        ID_CLEAR_BTN => begin_recording(2, hwin(r.clear_btn), hwnd),
+                        ID_PIN_RESET => push_change(SettingsChange::PinReset),
+                        ID_HELP_BTN => push_change(SettingsChange::OpenHelp),
+                        ID_ADD_HAND => {
+                            if let Some(path) = pick_png_file(hwin(r.add_hand)) {
+                                match custom_hands::add(&path) {
+                                    Ok(hand) => {
+                                        set_text(
+                                            hwin(r.hands_error_static),
+                                            &format!("\"{}\" added.", hand.name),
+                                        );
+                                        push_change(SettingsChange::CustomHandAdded {
+                                            id: hand.id,
+                                            name: hand.name,
+                                            ink: hand.ink,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        set_text(hwin(r.hands_error_static), &e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        ID_REMOVE_HAND => {
+                            let sel = unsafe { SendMessageW(hwin(r.hands_list), LB_GETCURSEL, None, None) }
+                                .0 as i32;
+                            if sel >= 0 {
+                                if let Some(id) = option_ids(ID_HANDS_LIST)
+                                    .and_then(|l| l.get(sel as usize).cloned())
+                                {
+                                    push_change(SettingsChange::CustomHandRemove(id));
+                                }
+                            }
+                        }
+                        ID_RESET_BTN => push_change(SettingsChange::Reset),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+/// Insert one tab item (probe-verified in this session).
+///
+/// This session's comctl32 reads the EXTENDED 7-field `TCITEMW`
+/// layout (`mask, dwState, dwStateMask, pszText, cchTextMax, iImage,
+/// lParam`) — the crate's struct. The classic 5-field struct with
+/// `cch = 0` stored no text at all (labels rendered blank) and with
+/// `cch > 0` crashed the control (access violation), so the crate
+/// `TCITEMW` is the only working insert path (probe:
+/// `src/bin/settingsprobe3.rs`, `src/bin/settingsprobe4.rs`).
+fn insert_tab_item(tab: HWND, idx: u32, text: &str) {
+    let mut t = wide(text);
+    let item = TCITEMW {
+        mask: TCIF_TEXT,
+        dwState: TAB_CONTROL_ITEM_STATE(0),
+        dwStateMask: TAB_CONTROL_ITEM_STATE(0),
+        pszText: PWSTR(t.as_mut_ptr()),
+        cchTextMax: text.len() as i32,
+        iImage: 0,
+        lParam: LPARAM(0),
+    };
+    unsafe {
+        let _ = SendMessageW(
+            tab,
+            TCM_INSERTITEMW,
+            Some(WPARAM(idx as usize)),
+            Some(LPARAM(std::ptr::addr_of!(item) as isize)),
+        );
+    }
+}
+
+/// The tab control's current selection (0 on failure).
+fn query_tab_sel(tab: HWND) -> i32 {
+    let sel = unsafe { SendMessageW(tab, TCM_GETCURSEL, None, None) }.0 as i32;
+    if sel < 0 {
+        0
+    } else {
+        sel
+    }
+}
+
+/// Show the controls of tab `current`, hide all the others.
+/// `keepshand` additionally follows the interact-key rule (reference
+/// `interactKeepsHand` row visibility).
+fn set_tab_visibility(
+    controls: &[[HWND; TAB_MAX_CONTROLS]; TAB_COUNT],
+    counts: &[i32; TAB_COUNT],
+    current: i32,
+    keepshand: HWND,
+    keepshand_on: bool,
+) {
+    for (i, list) in controls.iter().enumerate() {
+        let show = (i as i32) == current;
+        for &h in list.iter().take(counts[i] as usize) {
+            if h.is_invalid() {
+                continue;
+            }
+            let _ = unsafe {
+                ShowWindow(h, if show { SW_SHOWNOACTIVATE } else { SW_HIDE })
+            };
+        }
+    }
+    let show_kh = current == TAB_HOTKEYS && keepshand_on;
+    let _ = unsafe {
+        ShowWindow(
+            keepshand,
+            if show_kh { SW_SHOWNOACTIVATE } else { SW_HIDE },
+        )
+    };
+}
+
+/// Scratch state for the `EnumWindows` scan inside
+/// [`repair_open_combo_list`] (the scan is synchronous on the
+/// settings thread; one open dropdown list is expected).
+struct ComboListScan {
+    left: i32,
+    bottom: i32,
+    found: isize,
+}
+
+/// One open dropdown list: the top-level `ComboLBox` handle, its
+/// on-screen rect and item height. Tracked by
+/// [`Settings::poll_open_lists`] while a combo is dropped down; the
+/// app publishes the rect to the hook as the wheel-capture region and
+/// the main thread scrolls the list with `LB_SETTOPINDEX`
+/// ([`Settings::apply_list_wheel`]).
+#[derive(Clone, Copy)]
+struct OpenList {
+    hwnd: isize,
+    rect: Rect,
+    item_h: i32,
+}
+
+/// Re-assert the real rect of an open combo dropdown list and report
+/// its final geometry.
+///
+/// Host quirks (probes: `src/bin/combodump.rs` `resizelist`/`scrolltest`
+/// and `src/bin/comboprobe.rs`): on this display session the top-level
+/// `ComboLBox` popup of a `CBS_DROPDOWNLIST` is sized with the correct
+/// left/top/width but a 2px height (zero rows + frame), so the user
+/// sees a single sliver and cannot select; the list carries no
+/// `WS_VSCROLL` and ignores `WM_MOUSEWHEEL`, and the host positions its
+/// top index around the current selection — so a long dropdown (38
+/// hand themes) would show a fixed ~8-row window starting at the
+/// selection. The items are all present and selection works as soon as
+/// the list gets a real height, so while a dropdown is open we:
+///
+/// - resize the list to as many rows as fit between the combo's bottom
+///   and the virtual-screen bottom (never more than the item count),
+///   so all — or as many as possible — items are visible at once;
+///
+/// The remainder of long lists is reachable with the mouse wheel: the
+/// LL hook captures wheel events over the list and the main thread
+/// applies `LB_SETTOPINDEX` ([`Settings::apply_list_wheel`]), and
+/// [`Settings::position_open_list_top`] starts each open at the top.
+/// A list that already has enough height is left untouched.
+fn repair_open_combo_list(combo: HWND, screen: &Rect) -> Option<OpenList> {
+    let count = unsafe { SendMessageW(combo, CB_GETCOUNT, None, None) }.0 as i32;
+    if count <= 0 {
+        return None;
+    }
+    let item_h = unsafe { SendMessageW(combo, CB_GETITEMHEIGHT, Some(WPARAM(0)), None) }.0 as i32;
+    let item_h = if item_h > 0 { item_h } else { 16 };
+    let mut cr = RECT::default();
+    if unsafe { GetWindowRect(combo, &mut cr) }.is_err() {
+        return None;
+    }
+    // Fit as many rows as the space below the combo allows (the 2px
+    // list frame included), capped at the item count.
+    let rows = ((screen.y + screen.h - cr.bottom - 2) / item_h).max(1).min(count);
+    let want_h = rows * item_h + 2;
+    let mut scan = ComboListScan { left: cr.left, bottom: cr.bottom, found: 0 };
+    // SAFETY: `scan` lives until the synchronous `EnumWindows` returns;
+    // the callback runs on this thread and only writes `found`.
+    unsafe extern "system" fn list_cb(h: HWND, l: LPARAM) -> BOOL {
+        let s = &mut *(l.0 as *mut ComboListScan);
+        if s.found != 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut buf[..]) };
+        let end = (n as usize).min(buf.len());
+        if String::from_utf16_lossy(&buf[..end]) != "ComboLBox" {
+            return BOOL(1);
+        }
+        if unsafe { IsWindowVisible(h) } != BOOL(1) {
+            return BOOL(1);
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(h, &mut r) }.is_err() {
+            return BOOL(1);
+        }
+        if r.left != s.left || r.top < s.bottom {
+            return BOOL(1);
+        }
+        s.found = h.0 as isize;
+        BOOL(0)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(list_cb), LPARAM(std::ptr::addr_of_mut!(scan) as isize));
+    }
+    if scan.found == 0 {
+        return None;
+    }
+    let list = HWND(scan.found as *mut core::ffi::c_void);
+    let mut lr = RECT::default();
+    if unsafe { GetWindowRect(list, &mut lr) }.is_err() {
+        return None;
+    }
+    if lr.bottom - lr.top < want_h {
+        unsafe {
+            let _ = MoveWindow(list, cr.left, cr.bottom, cr.right - cr.left, want_h, true);
+        }
+        lr.top = cr.bottom;
+        lr.bottom = cr.bottom + want_h;
+    }
+    Some(OpenList {
+        hwnd: list.0 as isize,
+        rect: Rect::new(lr.left, lr.top, lr.right - lr.left, lr.bottom - lr.top),
+        item_h,
+    })
+}
+
+/// Create one child control (id via the `hmenu` parameter).
+fn create_child(
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: WINDOW_STYLE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: u16,
+    instance: HINSTANCE,
+) -> std::io::Result<HWND> {
+    let cw = wide(class);
+    let tw = wide(text);
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(cw.as_ptr()),
+            PCWSTR(tw.as_ptr()),
+            style,
+            x,
+            y,
+            w,
+            h,
+            Some(parent),
+            Some(HMENU(id as usize as *mut core::ffi::c_void)),
+            Some(instance),
+            None,
+        )
+    }
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("CreateWindowExW ({class}) failed: {e:?}"),
+        )
+    })
+}
+
+/// Populate a combo (CB_ADDSTRING per title) and select by id.
+fn fill_combo(combo: HWND, titles: &[String], ids: &[String], select: &str) {
+    for t in titles {
+        let tw = wide(t);
+        unsafe {
+            let _ = SendMessageW(
+                combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(tw.as_ptr() as isize)),
+            );
+        }
+    }
+    if let Some(idx) = ids.iter().position(|id| id == select) {
+        unsafe {
+            let _ = SendMessageW(
+                combo,
+                CB_SETCURSEL,
+                Some(WPARAM(idx)),
+                None,
+            );
+        }
+    }
+}
+
+/// Rebuild a combo from scratch (CB_RESETCONTENT + refill + select).
+fn rebuild_combo(combo: HWND, titles: &[String], ids: &[String], select: &str) {
+    unsafe {
+        let _ = SendMessageW(combo, CB_RESETCONTENT, None, None);
+    }
+    fill_combo(combo, titles, ids, select);
+}
+
+fn interact_title(k: &str) -> String {
+    match k {
+        "alt" => "Alt".to_string(),
+        "win" => "Win".to_string(),
+        "ctrl" => "Ctrl".to_string(),
+        _ => "Off".to_string(),
+    }
+}
+
+fn draw_title(k: &str) -> String {
+    match k {
+        "shift" => "Shift".to_string(),
+        "ctrl" => "Ctrl".to_string(),
+        "win" => "Win".to_string(),
+        _ => "Off (no drawing)".to_string(),
+    }
+}
+
+fn fade_title(s: i32) -> String {
+    if s == 0 {
+        "Keep".to_string()
+    } else {
+        format!("{s} s")
+    }
+}
+
+impl Settings {
+    /// Create the window + child controls from `state`. The window is
+    /// hidden until `open()`.
+    pub fn create(gdip: &GdiPlus, screen: Rect, state: &SettingsState) -> std::io::Result<Settings> {
+        let _ = gdip; // Native controls — no GDI+ drawing needed.
+        ensure_init();
+        ensure_class()?;
+        let instance = hinstance()?;
+        let class = wide(CLASS_NAME);
+        let title = wide(WINDOW_TITLE);
+        let x = screen.x + (screen.w - WIN_W) / 2;
+        let y = screen.y + (screen.h - WIN_H) / 2;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW,
+                x,
+                y,
+                WIN_W,
+                WIN_H,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("CreateWindowExW (settings) failed: {e:?}"),
+            )
+        })?;
+
+        // ---- Tab control (probe-verified in this session) ----------
+        // `SysTabControl32` needs WS_CHILD + WS_VISIBLE (without
+        // WS_VISIBLE real clicks don't reach the control) and the
+        // TCS_TABS|TCS_FOCUSONBUTTONDOWN style bits (0x1004).
+        let tab = create_child(
+            hwnd, "SysTabControl32", "",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x1004),
+            8, 6, 428, 34, 0, instance,
+        )?;
+        for (i, label) in TAB_LABELS.iter().enumerate() {
+            insert_tab_item(tab, i as u32, label);
+        }
+        unsafe {
+            let _ = SendMessageW(tab, TCM_SETCURSEL, Some(WPARAM(0)), None);
+        }
+
+        // ---- Pointer tab --------------------------------------------
+        let style_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            28, 64, 300, 24, ID_STYLE_COMBO, instance,
+        )?;
+        let size_track = create_child(
+            hwnd, "msctls_trackbar32", "",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(TBS_HORZ | TBS_ENABLE),
+            28, 98, 404, 44, ID_SIZE_TRACK, instance,
+        )?;
+        let shadow_check = create_child(
+            hwnd, "Button", "Show shadow",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 156, 200, 20, ID_SHADOW_CHECK, instance,
+        )?;
+        // Full-width row of its own — the label no longer truncates
+        // at the window edge.
+        let inkbtn_check = create_child(
+            hwnd, "Button", "Show ink button in the toolbar",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 182, 400, 20, ID_INKBTN_CHECK, instance,
+        )?;
+        let pointer_group = create_child(
+            hwnd, "Button", "Pointer",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- Ink tab --------------------------------------------------
+        let colour_static = create_child(
+            hwnd, "Static", "Colour",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 66, 60, 16, 0, instance,
+        )?;
+        let ink_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            96, 64, 220, 24, ID_INK_COMBO, instance,
+        )?;
+        let fade_static = create_child(
+            hwnd, "Static", "Fade",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 100, 60, 16, 0, instance,
+        )?;
+        let fade_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            96, 98, 220, 24, ID_FADE_COMBO, instance,
+        )?;
+        let draw_static = create_child(
+            hwnd, "Static", "Draw while holding",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 134, 120, 16, 0, instance,
+        )?;
+        let draw_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            156, 132, 200, 24, ID_DRAW_KEY_COMBO, instance,
+        )?;
+        let ink_group = create_child(
+            hwnd, "Button", "Ink",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- Sound tab -------------------------------------------------
+        let sound_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            28, 64, 260, 24, ID_SOUND_COMBO, instance,
+        )?;
+        let hands_check = create_child(
+            hwnd, "Button", "Hand styles",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 98, 200, 20, ID_HANDS_CHECK, instance,
+        )?;
+        let laser_check = create_child(
+            hwnd, "Button", "Laser dot",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 126, 200, 20, ID_LASER_CHECK, instance,
+        )?;
+        let sound_group = create_child(
+            hwnd, "Button", "Sound",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- Hotkeys tab -----------------------------------------------
+        let interact_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            28, 64, 200, 24, ID_INTERACT_COMBO, instance,
+        )?;
+        let keepshand_check = create_child(
+            hwnd, "Button", "While holding, keep the hand (no normal cursor)",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 98, 400, 20, ID_KEEPHAND_CHECK, instance,
+        )?;
+        let toggle_label = create_child(
+            hwnd, "Static",
+            &format!("Turn the pointer on or off: {}", state.toggle_label),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 128, 220, 16, 0, instance,
+        )?;
+        let toggle_btn = create_child(
+            hwnd, "Button",
+            &format!("Record: {}", state.toggle_label),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            260, 124, 172, 24, ID_TOGGLE_BTN, instance,
+        )?;
+        let clear_label = create_child(
+            hwnd, "Static",
+            &format!("Clear the drawing: {}", state.clear_label),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 158, 220, 16, 0, instance,
+        )?;
+        let clear_btn = create_child(
+            hwnd, "Button",
+            &format!("Record: {}", state.clear_label),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            260, 154, 172, 24, ID_CLEAR_BTN, instance,
+        )?;
+        let shortcut_error = create_child(
+            hwnd, "Static", "",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 190, 404, 16, 0, instance,
+        )?;
+        let hotkeys_group = create_child(
+            hwnd, "Button", "Hotkeys",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- Toolbar (pin styles) tab ---------------------------------
+        let pin_list = create_child(
+            hwnd, "ListBox", "",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER
+                | WINDOW_STYLE((LBS_NOTIFY | LBS_HASSTRINGS) as u32),
+            28, 64, 252, 140, ID_PIN_LIST, instance,
+        )?;
+        let pin_reset_btn = create_child(
+            hwnd, "Button", "Reset to defaults",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            292, 64, 140, 24, ID_PIN_RESET, instance,
+        )?;
+        let pin_hint = create_child(
+            hwnd, "Static",
+            "Click a style to pin it to the toolbar (max 8), click it again to unpin.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            292, 96, 140, 100, 0, instance,
+        )?;
+        let toolbar_group = create_child(
+            hwnd, "Button", "In your toolbar",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- Hands (custom) tab ---------------------------------------
+        let hands_list = create_child(
+            hwnd, "ListBox", "",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER
+                | WINDOW_STYLE((LBS_NOTIFY | LBS_HASSTRINGS) as u32),
+            28, 64, 252, 100, ID_HANDS_LIST, instance,
+        )?;
+        let add_hand = create_child(
+            hwnd, "Button", "Make your own…",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            292, 64, 140, 24, ID_ADD_HAND, instance,
+        )?;
+        let remove_hand = create_child(
+            hwnd, "Button", "Remove",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            292, 96, 140, 24, ID_REMOVE_HAND, instance,
+        )?;
+        let hands_error = create_child(
+            hwnd, "Static",
+            "Turn any idea into a hand with ChatGPT or another image tool.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 172, 404, 32, 0, instance,
+        )?;
+        let hands_group = create_child(
+            hwnd, "Button", "Your hands",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- General / About tab --------------------------------------
+        // Version comes from `version` in Cargo.toml via the compile-time
+        // `CARGO_PKG_VERSION` — single source of truth, no hardcoded copy.
+        let about_title =
+            format!("TinyHands for Windows — v{}", env!("CARGO_PKG_VERSION"));
+        let login_check = create_child(
+            hwnd, "Button", "Start TinyHands when I log in",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 64, 300, 20, ID_LOGIN_CHECK, instance,
+        )?;
+        let render_static = create_child(
+            hwnd, "Static", "Render mode",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 96, 86, 16, 0, instance,
+        )?;
+        let render_combo = create_child(
+            hwnd, "ComboBox", "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            124, 94, 220, 24, ID_RENDER_COMBO, instance,
+        )?;
+        let help_btn = create_child(
+            hwnd, "Button", "Getting started\u{2026}",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            28, 126, 160, 24, ID_HELP_BTN, instance,
+        )?;
+        let about_static = create_child(
+            hwnd, "Static", &about_title,
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 158, 404, 16, 0, instance,
+        )?;
+        let license_static = create_child(
+            hwnd, "Static", "MIT License — see LICENSE",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 178, 404, 16, 0, instance,
+        )?;
+        let reference_static = create_child(
+            hwnd, "Static",
+            "A port of the original TinyHand for macOS (tinyhands-mac-reference)",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 198, 404, 16, 0, instance,
+        )?;
+        let reset_btn = create_child(
+            hwnd, "Button", "Reset settings",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            28, 226, 140, 24, ID_RESET_BTN, instance,
+        )?;
+        let general_group = create_child(
+            hwnd, "Button", "General",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
+            12, 44, 436, 216, 0, instance,
+        )?;
+
+        // ---- Populate from state -------------------------------------
+        unsafe {
+            let range = (((styles::POINTER_SIZE_MIN * 100.0).round() as i32)
+                | (((styles::POINTER_SIZE_MAX * 100.0).round() as i32) << 16)) as isize;
+            let _ = SendMessageW(
+                size_track,
+                TBM_SETRANGE,
+                Some(WPARAM(1)),
+                Some(LPARAM(range)),
+            );
+            let _ = SendMessageW(
+                size_track,
+                TBM_SETPOS,
+                Some(WPARAM(1)),
+                Some(LPARAM((state.pointer_size * 100.0).round() as isize)),
+            );
+            let _ = SendMessageW(
+                shadow_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.show_shadow { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                inkbtn_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.show_ink_button { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                hands_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.sound_hands { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                laser_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.sound_laser { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                keepshand_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.interact_keeps_hand { 1 } else { 0 })),
+                None,
+            );
+            // The "while holding" row exists only while the interact
+            // key is active (reference row visibility); the tab logic
+            // (set_tab_visibility) combines that rule with the tab.
+            let _ = SendMessageW(
+                login_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.launch_at_login { 1 } else { 0 })),
+                None,
+            );
+        }
+        let render_titles = vec![
+            "Overlay window".to_string(),
+            "Live capture".to_string(),
+        ];
+        let render_ids = vec!["overlay".to_string(), "capture".to_string()];
+        // The render-mode rows are the fixed overlay/capture ids. The
+        // combo was never populated before this rework (empty
+        // dropdown) — fill it like the other combos.
+        fill_combo(render_combo, &render_titles, &render_ids, &state.render_mode);
+        let interact_on = state.interact_key != "off";
+        let none = HWND(std::ptr::null_mut());
+        // Per-tab control lists (padded with invalid handles) — the
+        // tab switch shows one list, hides the others.
+        let tab_controls: [[HWND; TAB_MAX_CONTROLS]; TAB_COUNT] = [
+            [style_combo, size_track, shadow_check, inkbtn_check,
+             pointer_group, none, none, none, none, none],
+            [colour_static, ink_combo, fade_static, fade_combo,
+             draw_static, draw_combo, ink_group, none, none, none],
+            [sound_combo, hands_check, laser_check, sound_group,
+             none, none, none, none, none, none],
+            [interact_combo, keepshand_check, toggle_label, toggle_btn,
+             clear_label, clear_btn, shortcut_error, hotkeys_group,
+             none, none],
+            [pin_list, pin_reset_btn, pin_hint, toolbar_group,
+             none, none, none, none, none, none],
+            [hands_list, add_hand, remove_hand, hands_error, hands_group,
+             none, none, none, none, none],
+            [login_check, render_static, render_combo, help_btn,
+             about_static, license_static, reference_static, reset_btn,
+             general_group, none],
+        ];
+        let tab_counts: [i32; TAB_COUNT] = [5, 7, 4, 8, 4, 5, 9];
+        set_tab_visibility(&tab_controls, &tab_counts, 0, keepshand_check, interact_on);
+        fill_combo(style_combo, &style_titles_with_marker(state), &state.style_ids, &state.current_style);
+        let ink_ids = std::iter::once(styles::INK_MATCH.to_string())
+            .chain(styles::INK_FIXED.iter().map(|(id, _, _)| id.to_string()))
+            .collect::<Vec<_>>();
+        let ink_titles = std::iter::once("Match the pointer".to_string())
+            .chain(styles::INK_FIXED.iter().map(|(_, t, _)| t.to_string()))
+            .collect::<Vec<_>>();
+        fill_combo(ink_combo, &ink_titles, &ink_ids, &state.ink_choice);
+        let fade_ids: Vec<String> =
+            styles::FADE_CHOICES.iter().map(|s| s.to_string()).collect();
+        let fade_titles: Vec<String> =
+            styles::FADE_CHOICES.iter().map(|s| fade_title(*s)).collect();
+        fill_combo(fade_combo, &fade_titles, &fade_ids, &state.fade_seconds.to_string());
+        let draw_ids: Vec<String> =
+            styles::DRAW_CHOICES.iter().map(|k| k.to_string()).collect();
+        let draw_titles: Vec<String> =
+            styles::DRAW_CHOICES.iter().map(|k| draw_title(k)).collect();
+        fill_combo(draw_combo, &draw_titles, &draw_ids, &state.draw_key);
+        let sound_ids: Vec<String> =
+            styles::SOUND_CHOICES.iter().map(|s| s.to_string()).collect();
+        let sound_titles: Vec<String> =
+            styles::SOUND_CHOICES.iter().map(|s| s.to_string()).collect();
+        fill_combo(sound_combo, &sound_titles, &sound_ids, &state.sound_choice);
+        let interact_ids: Vec<String> =
+            styles::INTERACT_CHOICES.iter().map(|k| k.to_string()).collect();
+        let interact_titles: Vec<String> =
+            styles::INTERACT_CHOICES.iter().map(|k| interact_title(k)).collect();
+        fill_combo(interact_combo, &interact_titles, &interact_ids, &state.interact_key);
+        rebuild_listbox(pin_list, &pin_titles(state), &style_ids_of(state));
+        rebuild_listbox(hands_list, &state.custom_styles.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), &state.custom_styles.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>());
+
+        // ---- Register for the WndProc ---------------------------------
+        if let Ok(mut m) = COMBO_OPTIONS.lock() {
+            m.insert(ID_STYLE_COMBO, state.style_ids.clone());
+            m.insert(ID_INK_COMBO, ink_ids);
+            m.insert(ID_DRAW_KEY_COMBO, draw_ids);
+            m.insert(ID_SOUND_COMBO, sound_ids);
+            m.insert(ID_INTERACT_COMBO, interact_ids);
+            // Fixed render-mode options ("overlay" / "capture" — see
+            // `App::set_render_mode` + `Prefs::validate`).
+            m.insert(
+                ID_RENDER_COMBO,
+                vec!["overlay".to_string(), "capture".to_string()],
+            );
+            m.insert(
+                ID_PIN_LIST,
+                style_ids_of(state),
+            );
+            m.insert(
+                ID_HANDS_LIST,
+                state.custom_styles.iter().map(|(i, _)| i.clone()).collect(),
+            );
+        }
+        *SHORTCUT_LABELS.lock().expect("SHORTCUT_LABELS poisoned") =
+            (state.toggle_label.clone(), state.clear_label.clone());
+        if let Some(err) = &state.shortcut_error {
+            set_text(shortcut_error, err);
+        }
+        if let Ok(mut reg) = REGISTRY.lock() {
+            *reg = Some(ChildRegistry {
+                style_combo: style_combo.0 as isize,
+                size_track: size_track.0 as isize,
+                shadow_check: shadow_check.0 as isize,
+                inkbtn_check: inkbtn_check.0 as isize,
+                ink_combo: ink_combo.0 as isize,
+                fade_combo: fade_combo.0 as isize,
+                draw_combo: draw_combo.0 as isize,
+                sound_combo: sound_combo.0 as isize,
+                hands_check: hands_check.0 as isize,
+                laser_check: laser_check.0 as isize,
+                interact_combo: interact_combo.0 as isize,
+                keepshand_check: keepshand_check.0 as isize,
+                toggle_btn: toggle_btn.0 as isize,
+                clear_btn: clear_btn.0 as isize,
+                login_check: login_check.0 as isize,
+                pin_list: pin_list.0 as isize,
+                _pin_reset_btn: pin_reset_btn.0 as isize,
+                hands_list: hands_list.0 as isize,
+                add_hand: add_hand.0 as isize,
+                _remove_hand: remove_hand.0 as isize,
+                render_combo: render_combo.0 as isize,
+                _help_btn: help_btn.0 as isize,
+                _toggle_label_static: toggle_label.0 as isize,
+                _clear_label_static: clear_label.0 as isize,
+                _shortcut_error_static: shortcut_error.0 as isize,
+                hands_error_static: hands_error.0 as isize,
+                _reset_btn: reset_btn.0 as isize,
+            });
+        }
+
+        Ok(Settings {
+            hwnd,
+            _screen: screen,
+            open: false,
+            tab,
+            last_tab: 0,
+            open_combo: -1,
+            open_list: None,
+            wheel_acc: 0,
+            interact_on,
+            tab_controls,
+            tab_counts,
+            style_combo,
+            size_track,
+            shadow_check,
+            inkbtn_check,
+            _pointer_group: pointer_group,
+            _colour_static: colour_static,
+            ink_combo,
+            fade_combo,
+            draw_combo,
+            _fade_static: fade_static,
+            _draw_static: draw_static,
+            _ink_group: ink_group,
+            sound_combo,
+            hands_check,
+            laser_check,
+            _sound_group: sound_group,
+            interact_combo,
+            keepshand_check,
+            toggle_btn,
+            clear_btn,
+            _hotkeys_group: hotkeys_group,
+            login_check,
+            render_combo,
+            _render_static: render_static,
+            _help_btn: help_btn,
+            pin_list,
+            _pin_reset_btn: pin_reset_btn,
+            _pin_hint_static: pin_hint,
+            _toolbar_group: toolbar_group,
+            hands_list,
+            _add_hand: add_hand,
+            _remove_hand: remove_hand,
+            _hands_group: hands_group,
+            toggle_label_static: toggle_label,
+            clear_label_static: clear_label,
+            shortcut_error_static: shortcut_error,
+            _hands_error_static: hands_error,
+            _about_static: about_static,
+            _license_static: license_static,
+            _reference_static: reference_static,
+            _reset_btn: reset_btn,
+            _general_group: general_group,
+        })
+    }
+
+    /// Refresh the control values from a new state (style/ink/etc.
+    /// changed in the toolbar, via a settings change, or by the
+    /// custom-hands list).
+    pub fn update_state(&mut self, state: &SettingsState) {
+        unsafe {
+            // Style combo rebuilds: custom hands appear/disappear.
+            rebuild_combo(
+                self.style_combo,
+                &style_titles_with_marker(state),
+                &state.style_ids,
+                &state.current_style,
+            );
+            if let Ok(mut m) = COMBO_OPTIONS.lock() {
+                m.insert(ID_STYLE_COMBO, state.style_ids.clone());
+            }
+            let _ = SendMessageW(
+                self.size_track,
+                TBM_SETPOS,
+                Some(WPARAM(1)),
+                Some(LPARAM((state.pointer_size * 100.0).round() as isize)),
+            );
+            let _ = SendMessageW(
+                self.shadow_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.show_shadow { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                self.inkbtn_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.show_ink_button { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                self.hands_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.sound_hands { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                self.laser_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.sound_laser { 1 } else { 0 })),
+                None,
+            );
+            let _ = SendMessageW(
+                self.keepshand_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.interact_keeps_hand { 1 } else { 0 })),
+                None,
+            );
+            // "While holding" row: only while the interact key is
+            // active AND the Hotkeys tab is the visible one.
+            self.interact_on = state.interact_key != "off";
+            let show_kh =
+                self.interact_on && query_tab_sel(self.tab) == TAB_HOTKEYS;
+            let _ = ShowWindow(
+                self.keepshand_check,
+                if show_kh {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_HIDE
+                },
+            );
+            let _ = SendMessageW(
+                self.login_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.launch_at_login { 1 } else { 0 })),
+                None,
+            );
+            if state.ink_choice == styles::INK_MATCH {
+                let _ = SendMessageW(
+                    self.ink_combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(0)),
+                    None,
+                );
+            } else if let Some(i) = styles::INK_FIXED
+                .iter()
+                .position(|(id, _, _)| *id == state.ink_choice)
+            {
+                let _ = SendMessageW(
+                    self.ink_combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(i + 1)),
+                    None,
+                );
+            }
+            if let Some(idx) =
+                styles::FADE_CHOICES.iter().position(|s| *s == state.fade_seconds)
+            {
+                let _ = SendMessageW(
+                    self.fade_combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(idx)),
+                    None,
+                );
+            }
+            if let Some(idx) = styles::SOUND_CHOICES
+                .iter()
+                .position(|s| *s == state.sound_choice)
+            {
+                let _ = SendMessageW(
+                    self.sound_combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(idx)),
+                    None,
+                );
+            }
+            if let Some(idx) = styles::INTERACT_CHOICES
+                .iter()
+                .position(|k| *k == state.interact_key)
+            {
+                let _ = SendMessageW(
+                    self.interact_combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(idx)),
+                    None,
+                );
+            }
+            if let Some(idx) =
+                styles::DRAW_CHOICES.iter().position(|k| *k == state.draw_key)
+            {
+                let _ = SendMessageW(
+                    self.draw_combo,
+                    CB_SETCURSEL,
+                    Some(WPARAM(idx)),
+                    None,
+                );
+            }
+            // Render-mode combo: fixed two rows, no rebuild needed.
+            let _ = SendMessageW(
+                self.render_combo,
+                CB_SETCURSEL,
+                Some(WPARAM(if state.render_mode == "capture" { 1 } else { 0 })),
+                None,
+            );
+            // Pin listbox + hands listbox rebuilds.
+            rebuild_listbox(self.pin_list, &pin_titles(state), &style_ids_of(state));
+            if let Ok(mut m) = COMBO_OPTIONS.lock() {
+                m.insert(ID_PIN_LIST, style_ids_of(state));
+            }
+            rebuild_listbox(
+                self.hands_list,
+                &state.custom_styles.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+                &state.custom_styles.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
+            );
+            if let Ok(mut m) = COMBO_OPTIONS.lock() {
+                m.insert(
+                    ID_HANDS_LIST,
+                    state.custom_styles.iter().map(|(i, _)| i.clone()).collect(),
+                );
+            }
+            // Shortcut recorders + error line.
+            *SHORTCUT_LABELS.lock().expect("SHORTCUT_LABELS poisoned") =
+                (state.toggle_label.clone(), state.clear_label.clone());
+            if RECORDING.load(Ordering::SeqCst) == 0 {
+                set_text(
+                    self.toggle_btn,
+                    &format!("Record: {}", state.toggle_label),
+                );
+                set_text(
+                    self.clear_btn,
+                    &format!("Record: {}", state.clear_label),
+                );
+            }
+            set_text(
+                self.toggle_label_static,
+                &format!("Turn the pointer on or off: {}", state.toggle_label),
+            );
+            set_text(
+                self.clear_label_static,
+                &format!("Clear the drawing: {}", state.clear_label),
+            );
+            set_text(
+                self.shortcut_error_static,
+                state.shortcut_error.as_deref().unwrap_or(""),
+            );
+            // Force a refresh of the whole window.
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_DRAWFRAME,
+            );
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.open = true;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Poll the tab selection and re-apply the per-tab visibility on
+    /// change. This display session does not deliver the
+    /// `TCN_SELCHANGE` notification at all (probe:
+    /// `src/bin/tabmode_probe.rs`), so polling is the only reliable
+    /// switch source; the app calls `poll_changes` every tick.
+    fn poll_tab(&mut self) {
+        let t = query_tab_sel(self.tab);
+        if t != self.last_tab {
+            self.last_tab = t;
+            set_tab_visibility(
+                &self.tab_controls,
+                &self.tab_counts,
+                t,
+                self.keepshand_check,
+                self.interact_on,
+            );
+        }
+    }
+
+    /// Repair the geometry of every open combo dropdown list.
+    ///
+    /// On this display session the `ComboLBox` popup is sized to a 2px
+    /// strip until re-asserted, carries no scrollbar and ignores the
+    /// mouse wheel (see [`repair_open_combo_list`]), and the
+    /// dropdown-open notification cannot be relied on either, so the
+    /// open state is polled with `CB_GETDROPPEDSTATE` — the same
+    /// polling contract as the tab selection. While a list is open,
+    /// its geometry is tracked in [`Self::open_list`]: the app
+    /// publishes the rect to the hook as the wheel-capture region and
+    /// the main thread scrolls the list with the wheel
+    /// ([`Self::apply_list_wheel`]).
+    fn poll_open_lists(&mut self) {
+        if !self.open {
+            self.open_combo = -1;
+            self.open_list = None;
+            self.wheel_acc = 0;
+            return;
+        }
+        let Ok(reg) = REGISTRY.lock() else {
+            return;
+        };
+        let Some(r) = reg.as_ref() else {
+            return;
+        };
+        let combos = [
+            r.style_combo,
+            r.ink_combo,
+            r.fade_combo,
+            r.draw_combo,
+            r.sound_combo,
+            r.interact_combo,
+            r.render_combo,
+        ];
+        // Only one dropdown can be open at a time; the first found
+        // wins, and its index doubles as the identity for the
+        // just-opened transition.
+        let mut found: Option<(i32, OpenList)> = None;
+        for (i, &raw) in combos.iter().enumerate() {
+            let combo = hwin(raw);
+            if combo.is_invalid() {
+                continue;
+            }
+            let dropped = unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, None, None) }.0;
+            if dropped != 0 {
+                if let Some(ol) = repair_open_combo_list(combo, &self._screen) {
+                    found = Some((i as i32, ol));
+                    break;
+                }
+            }
+        }
+        match found {
+            Some((idx, ol)) => {
+                if self.open_combo != idx {
+                    // Just opened (first tick with the list visible):
+                    // the host positions the top index around the
+                    // current selection ("only shows from there on"),
+                    // so re-position it for a full list view.
+                    self.open_combo = idx;
+                    self.wheel_acc = 0;
+                    self.position_open_list_top(&ol);
+                }
+                self.open_list = Some(ol);
+            }
+            None => {
+                self.open_combo = -1;
+                self.open_list = None;
+                self.wheel_acc = 0;
+            }
+        }
+    }
+
+    /// Position the top index of a just-opened list so the list is
+    /// visible from the top: `top = 0` while the current selection
+    /// fits in the visible window, otherwise the selection sits on the
+    /// bottom row (standard combobox "show the selection" behaviour).
+    fn position_open_list_top(&self, ol: &OpenList) {
+        let list = hwin(ol.hwnd);
+        if list.is_invalid() {
+            return;
+        }
+        let visible = ((ol.rect.h - 2) / ol.item_h).max(1);
+        let count = unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0 as i32;
+        let cursel = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0 as i32;
+        let top = if cursel >= visible {
+            (cursel - visible + 1).max(0)
+        } else {
+            0
+        };
+        if count > visible {
+            let top = top.min(count - visible);
+            unsafe {
+                let _ = SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(top as usize)), None);
+            }
+        }
+    }
+
+    /// The open dropdown list's on-screen rect (the app publishes it to
+    /// the hook as the wheel-capture region), or `None` while no list
+    /// is open.
+    pub fn open_list_rect(&self) -> Option<Rect> {
+        self.open_list.map(|ol| ol.rect)
+    }
+
+    /// Apply a captured mouse-wheel delta to the open dropdown list.
+    ///
+    /// The host's `ComboLBox` has no scrollbar and ignores
+    /// `WM_MOUSEWHEEL`, so the LL hook captures wheel events over the
+    /// list and posts `WM_APP_LIST_WHEEL` to the main window
+    /// (`hook::mouse_hook_proc`); this converts the delta into
+    /// `LB_SETTOPINDEX` steps here. One step per ±120 of accumulated
+    /// delta (mouse notches and trackpad swipes both work). Wheel
+    /// deltas are *negative* for wheel-down, while scrolling down
+    /// *increases* the top index — hence the sign flip.
+    pub fn apply_list_wheel(&mut self, delta: i32) {
+        let Some(ol) = self.open_list else {
+            return;
+        };
+        let list = hwin(ol.hwnd);
+        if list.is_invalid() {
+            return;
+        }
+        self.wheel_acc += delta;
+        let mut rows: i32 = 0;
+        while self.wheel_acc <= -120 {
+            self.wheel_acc += 120;
+            rows += 1; // wheel down → later items → top increases
+        }
+        while self.wheel_acc >= 120 {
+            self.wheel_acc -= 120;
+            rows -= 1; // wheel up → earlier items → top decreases
+        }
+        if rows == 0 {
+            return;
+        }
+        let count = unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0 as i32;
+        let top = unsafe { SendMessageW(list, LB_GETTOPINDEX, None, None) }.0 as i32;
+        let visible = ((ol.rect.h - 2) / ol.item_h).max(1);
+        if count <= visible {
+            return;
+        }
+        let new_top = (top + rows).clamp(0, count - visible);
+        if new_top != top {
+            unsafe {
+                let _ =
+                    SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(new_top as usize)), None);
+            }
+        }
+    }
+
+    /// Drain the queued settings changes (if any).
+    pub fn poll_changes(&mut self) -> Vec<SettingsChange> {
+        self.poll_tab();
+        self.poll_open_lists();
+        if let Ok(mut q) = CHANGES.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Re-assert the topmost Z-order (kept above the overlay while open).
+    pub fn reassert_topmost(&self) {
+        if !self.open {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = REGISTRY.lock() {
+            *reg = None;
+        }
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn style_titles_with_marker(state: &SettingsState) -> Vec<String> {
+    let mut titles = state.style_titles.clone();
+    if let Some(i) = state.style_ids.iter().position(|id| id == &state.current_style) {
+        if i < titles.len() {
+            titles[i] = format!("{} (current)", titles[i]);
+        }
+    }
+    titles
+}
+
+fn style_ids_of(state: &SettingsState) -> Vec<String> {
+    state.style_ids.clone()
+}
+
+/// Pin-listbox rows: "● " prefix marks the pinned styles.
+fn pin_titles(state: &SettingsState) -> Vec<String> {
+    state
+        .style_ids
+        .iter()
+        .zip(state.style_titles.iter())
+        .map(|(id, title)| {
+            if state.pinned.iter().any(|p| p == id) {
+                format!("● {title}")
+            } else {
+                title.clone()
+            }
+        })
+        .collect()
+}
+
+/// Rebuild a listbox from scratch (LB_RESETCONTENT + rows + no select).
+fn rebuild_listbox(list: HWND, rows: &[String], _ids: &[String]) {
+    unsafe {
+        let _ = SendMessageW(list, LB_RESETCONTENT, None, None);
+    }
+    for row in rows {
+        let rw = wide(row);
+        unsafe {
+            let _ = SendMessageW(
+                list,
+                LB_ADDSTRING,
+                None,
+                Some(LPARAM(rw.as_ptr() as isize)),
+            );
+        }
+    }
+    unsafe {
+        let _ = SendMessageW(list, LB_SETCURSEL, Some(WPARAM((-1i32) as usize)), None);
+    }
+}

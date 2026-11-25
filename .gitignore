@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Release artifacts (getrennt als Downloads verwaltet)
+/*.zip
+
+# Dev-Session-Logs und Probe-Ausgaben (nur Repo-Root)
+/*.txt
+
+# Verstreute Capture-Artefakte
+/.png
+/B.png
+/C.png
+/E.png
+/render_test.png
