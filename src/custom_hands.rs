@@ -168,7 +168,7 @@ pub fn add(source: &Path) -> std::io::Result<CustomHand> {
 
     check(&alpha, w, h)?;
     let box_ = bounds(&alpha, w, h).expect("check() guarantees a non-empty box");
-    let ink = ink(&pixel, w, h);
+    let ink = pick_ink(&pixel, w, h);
     let composed = compose(&src, &alpha, box_, w, h)
         .map_err(|e| problem(&format!("TinyHand couldn't put that hand on a stick: {e}")))?;
 
@@ -376,7 +376,10 @@ fn bounds(
 /// 5×5×5 RGB buckets over un-premultiplied colour, the densest
 /// mid-luminance bucket wins; near-gray falls back to a neutral
 /// gray, very bright colours are scaled down to 0.82.
-fn ink(pixel: &impl Fn(u32, u32) -> u32, w: u32, h: u32) -> u32 {
+///
+/// Public so asset discovery (`discovery`) can pick the same ink for
+/// discovered `assets/hand_*.png` styles.
+pub fn pick_ink(pixel: &impl Fn(u32, u32) -> u32, w: u32, h: u32) -> u32 {
     // key → (count, r-sum, g-sum, b-sum)
     let mut buckets: HashMap<u32, (u32, f32, f32, f32)> = HashMap::new();
     let mut y = 0u32;

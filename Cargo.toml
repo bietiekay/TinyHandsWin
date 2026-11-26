@@ -1,6 +1,6 @@
 [package]
 name = "tinyhands-win"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Tiny hand on a stick for Windows — native port of the macOS TinyHand reference app"
 license = "MIT"
@@ -12,6 +12,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
     "Win32_Graphics_Direct2D",

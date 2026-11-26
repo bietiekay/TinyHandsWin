@@ -279,6 +279,7 @@ fn build_state() -> SettingsState {
         shortcut_error: None,
         pinned: vec!["lavender".to_string(), "laser".to_string()],
         custom_styles: Vec::new(),
+        discovery_errors: Vec::new(),
     }
 }
 

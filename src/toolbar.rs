@@ -583,11 +583,14 @@ fn exit_x(g: *mut GpGraphics, x: i32, y: i32, _size: f32) -> io::Result<()> {
 /// high-quality interpolation).
 fn hand_thumb(g: *mut GpGraphics, style_id: &str, x: i32, y: i32, size: f32) -> io::Result<()> {
     // Custom hands live in the hands dir (`custom-<id>.png`); built-ins
-    // in `assets/`.
+    // and discovered hands (`hand_<id>.png` beyond the built-ins) in
+    // `assets/`.
     let path = if let Some(name) = styles::asset_name(style_id) {
         paths::asset_path(&name)
     } else if styles::is_custom(style_id) {
         crate::custom_hands::hand_path(style_id)
+    } else if let Some(p) = crate::discovery::path_for(style_id) {
+        p
     } else {
         return Ok(()); // laser has no asset
     };

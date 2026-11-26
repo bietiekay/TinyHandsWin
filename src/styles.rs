@@ -138,11 +138,12 @@ pub const INK_FIXED: &[(&str, &str, u32)] = &[
 pub fn resolve_ink(choice: &str, style_id: &str) -> u32 {
     /// Built-in ink first, then the custom hand's picked ink
     /// (reference: custom styles carry their own ink), then the
-    /// purple default.
+    /// discovered asset's picked ink, then the purple default.
     fn style_ink(style_id: &str) -> u32 {
         by_id(style_id)
             .map(|s| s.ink)
             .or_else(|| crate::custom_hands::get(style_id).map(|c| c.ink))
+            .or_else(|| crate::discovery::ink_for(style_id))
             .unwrap_or(INK_PURPLE)
     }
     if choice == INK_MATCH {

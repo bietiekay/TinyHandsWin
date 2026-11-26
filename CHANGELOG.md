@@ -1,0 +1,194 @@
+# Changelog
+
+All notable changes to TinyHandsWin. The version number follows the
+`version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
+
+## v0.6.0
+
+### New
+
+- **Auto-discovery of extra hand assets in the assets folder**
+  (`src/discovery.rs`): at startup the app scans the assets folder for
+  `hand_<id>.png` files beyond the built-in hand styles (the `.png`
+  suffix is matched case-insensitively; the id is the stem after
+  `hand_`; built-in ids and the `custom-*` namespace are skipped). A
+  file is valid when the image loads and `measure::measure_alpha`
+  yields a hand+rod profile (a fist row and a wrist row). Each valid
+  file becomes an extra pointer style:
+  - id = the stem after `hand_` (e.g. `hand_neon_mouse.png` → id
+    `neon_mouse`);
+  - title = first letter capitalised + underscores → spaces (e.g.
+    "Neon mouse" — first-letter-only, the same convention as the
+    built-in titles such as "Low poly");
+  - ink colour picked from the opaque pixels with the same 5×5×5
+    bucket logic as the custom-hand import
+    (`custom_hands::pick_ink`; falls back to the purple default).
+  - Discovered hands appear in the settings style combo and the pin
+    list, can be pinned to the toolbar (max 8), render with a
+    thumbnail in the toolbar, and are accepted by the Prefs
+    validation while the file is registered. The scan result is
+    logged as `assets discovery: N valid hand(s), M invalid file(s)
+    in <dir>`.
+  - Invalid files produce one user-facing error line each (e.g.
+    `hand_bad.png: not measurable as a hand on a stick — no fist or
+    wrist profile found.`), shown on the Settings → Hands tab below
+    the existing hint (max 3 lines + "… (N more)") and in the app
+    log.
+  - Discovery is a startup scan only (no hot reload).
+- The repo ships `assets/hand_cat.png` as a discovered demo asset.
+
+### Fixed
+
+- **"Make your own…" file picker** (Settings → Your hands → Make your
+  own…): the PNG picker now uses the windows crate's typed
+  `OPENFILENAMEW` + `GetOpenFileNameW` (feature
+  `Win32_UI_Controls_Dialogs` in `Cargo.toml`). The previous
+  hand-rolled 23-field struct had the field order wrong from offset
+  60 on (`flags` at 88 instead of 92), so comdlg32 read a garbage
+  `lpstrTitle` pointer (the low word of the title string's address);
+  the dialog failed to open and earlier builds crashed. Import
+  validation is unchanged: single connected object, upright aspect
+  ratio 1.05–2.8 ("taller than it is wide"), one narrow finger in the
+  top 8% band, wrist/cuff in the bottom band, object ≥50% of image
+  height, no second object — violations show a specific message on
+  the Hands tab (e.g. "The hand should stand upright, taller than it
+  is wide.").
+
+## v0.5.1
+
+- **Dropdown scroll fix** (settings combos): the repaired 8-row list
+  could not be scrolled (no scroll bar) and anchored the top index
+  around the current selection on open — choosing a lower row
+  replaced the visible list and showed "only from there on" the
+  remaining items (all 7 combos affected, most severe in the
+  38-item pointer-style combo). Three-part fix: (a) **adaptive list
+  height** — `repair_open_combo_list()` sets the height to
+  `min(count, screen space)` rows (the 38-item list becomes 35 rows;
+  short combos exactly as tall as their items); (b) **top
+  positioning on open** — `position_open_list_top()` sets `top=0`
+  while the selection fits in the visible window, otherwise puts the
+  selection on the last row (every opening shows the full list);
+  (c) **wheel scrolling** — the `WH_MOUSE_LL` hook
+  (`hook.rs::mouse_hook_proc`) catches wheel events over the
+  published list rect (`HookShared::list_rect`) and posts
+  `WM_APP_LIST_WHEEL` (0x0403) to the main window;
+  `Settings::apply_list_wheel()` accumulates ±120 per notch and sets
+  `LB_SETTOPINDEX` steps, clamped to `count−visible` (both mouse
+  notching and trackpad flicks work). Session wheel quirk (probe
+  `src/bin/wheelprobe.rs`): the hook reports the delta in the high
+  word of `MSLLHOOKSTRUCT.mouseData` (`wparam` carries the message
+  itself, 0x020A, not `MAKEWHEELRESULT`); negative deltas are
+  sign-only (−120 arrives as i16 −32768) — the hook normalises every
+  negative delta to a standard −120 notch. The hooks are now
+  installed at startup in Normal mode (previously at first pointer
+  activation), idling while inactive — no behaviour change before
+  the first activation (`App::activate()` keeps its
+  `hook_installed` guard; the `OnceLock` in `hook::install` makes a
+  second installation harmless).
+
+## v0.5.0
+
+- **Settings dialog rework**: tab labels finally readable (crate
+  7-field `TCITEMW` with `cchTextMax = len`; the classic 5-field
+  `TCITEMW` stored no text with `cch = 0` and crashed with
+  `cch > 0`), compact window 460×430 → 460×310 (group boxes
+  330 → 216 tall, "Show ink button in the toolbar" on full width
+  instead of clipped), render-mode combo finally populated
+  (previously an empty dropdown: `CB_SETCURSEL` without
+  `CB_ADDSTRING`; now the two items "Overlay window" / "Live
+  capture"), shortcuts re-recordable via the visible Hotkeys tab.
+  Plus two session-specific fixes: ghost rendering (the window
+  class now carries `hbrBackground = GetSysColorBrush(COLOR_BTNFACE)`
+  so the freed area of a hidden tab control is repainted) and the
+  dropdown popup geometry (the 2-px-tall `ComboLBox` popup of this
+  host session is repaired by a polling geometry fix,
+  `poll_open_lists()` / `force_open_combo_list_geometry()`).
+
+## v0.4.0
+
+- **System-cursor hiding while the pointer is active** (balanced
+  `ShowCursor` counter per pure transition
+  `cursor_counter_transition`; marker file
+  `%LOCALAPPDATA%\TinyHandsWin\state\cursor-hidden.flag` +
+  `self_heal_cursor` on the next normal start after a force-kill;
+  E2E 12 → 13 steps: cursor hide + Esc re-show).
+- **Taskbar passthrough fix**: the taskbar rect for the
+  `WH_MOUSE_LL` passthrough region was searched with swapped
+  `FindWindowW` arguments (`Shell_TrayWnd` as *window title* instead
+  of *class* — the taskbar title is empty), so the taskbar was never
+  a passthrough region and the hook swallowed **every** taskbar
+  click (tray icon included) while the pointer was active. Now a
+  class lookup (`app.rs::taskbar_rect`) + regression test.
+- **Tray callback message on icon change**: `Tray::update` sent
+  `NIM_MODIFY` with `NIF_MESSAGE` but a default `uCallbackMessage`
+  (0 = `WM_NULL`), so the shell took the message over verbatim and,
+  after the first icon change (first pointer on/off), all tray
+  clicks went to a message nobody handles ("menu dead after first
+  hand use"). Now `WM_TRAY_CALLBACK` is re-declared on every modify.
+  Both fixes live-verified: right- and left-click on the tray icon
+  work now in **both** states, the pointer on **or** off.
+
+## v0.3.0
+
+- **Tray-only program**: no console window on launch
+  (`#![windows_subsystem = "windows"]`; the file logger in
+  `src/log.rs` covers all diagnostics).
+- **Tray right-click menu fix** in the foreign-foreground state
+  ("menu broken after first hand use"): a real anchor window as menu
+  owner + `AttachThreadInput`/`SetForegroundWindow` assertion with
+  restore afterwards (probe `src/bin/traymenu_probe.rs`).
+- **Double-click on the tray icon opens the settings window**
+  (left-click toggle only after the double-click window elapsed, via
+  `GetDoubleClickTime`).
+- **Activation/deactivation bound to the shortcuts** (Ctrl+Alt+H
+  toggle, Ctrl+Alt+X clear) — E2E 10 → 12 steps (draw-key steps +
+  hotkey toggle; Test mode registers the hotkeys itself).
+- **Draw-key gating**: drawing now requires the configured draw key
+  (default Shift; settings: Shift/Ctrl/Win/none) — without a held
+  key a press stays default behaviour (tiny tap or passthrough,
+  never ink); "none" disables drawing entirely.
+
+## v0.2.0
+
+- **Getting-started wizard** (`wizard.rs`): first-start 3-page
+  "what is this / how it works / where to go" window (560×460,
+  classic top-level window, only `Button`/`Static`) that opens
+  automatically while `Prefs::flags.welcome_shown` is false
+  (reference UserDefaults flag `welcomeShown`); re-openable via the
+  tray menu ("Help / Getting started", `TrayAction::Help`) and the
+  Settings → General button ("Getting started…",
+  `SettingsChange::OpenHelp`).
+- **Render-mode combo** in the settings General tab (ids "overlay" /
+  "capture"; reports `SettingsChange::RenderMode`, which the app
+  applies live in-place via `App::set_render_mode`).
+- **Tray menu item "Help / Getting started"** (opens the wizard).
+
+## v0.1.0
+
+- First version: the complete feature set of the reference app —
+  overlay (per-pixel-alpha layered window over the virtual screen),
+  arm/laser pose math + GDI+ rendering incl. the arm shadow
+  (3-pass silhouette), tiny taps, hold-drag ink (midpoint smoothing,
+  freeze, fade, clear), interact-key passthrough (default Alt) incl.
+  "While holding, keep the hand" (`interactKeepsHand`),
+  reassignable shortcuts (recorder in the settings, atomic
+  both-or-none re-registration with rollback + error display,
+  defaults Ctrl+Alt+H / Ctrl+Alt+X), toolbar with auto-hide + ink
+  tray + first-run hint + optional ink button (`showInkButton`),
+  style pinning (toolbar row, max 8, "In your toolbar" listbox +
+  Reset to defaults), tray icon + menu (right-click via
+  normalised `NIN_SELECT`/`WM_RBUTTONUP`/`WM_CONTEXTMENU` events,
+  `TPM_RETURNCMD`), settings window with 7 native tabs
+  (`SysTabControl32`), JSON preferences, 6 original tap sounds,
+  file logging, single-instance (named mutex), launch at login
+  (HKCU Run-key), all 37 pointer styles + 36 original assets,
+  custom hands (import pipeline from `HandMaker.swift`: validation
+  battery, 1024×1536 canvas with capsule rod and 5-stop gradient,
+  ink picking from 5×5×5 RGB buckets, `hands.json` index, "Make your
+  own…" dialog, remove with fallback to *Lavender*), and the
+  alternative capture-mode render path (D3D11/D2D flip swap chain
+  with live background against self-capture, `--capture-test`
+  5/5). Test gate at the time: unit tests (`cargo test`),
+  `--render-test` (37 style panels), `--e2e-test` (10/10 at the
+  time; grew to 13/13 with v0.3/v0.4) — later versions added unit
+  tests and E2E steps on top of this gate.

@@ -36,6 +36,7 @@ pub mod app;
 pub mod armview;
 pub mod capture;
 pub mod capture_test;
+pub mod discovery;
 pub mod e2e;
 pub mod gdiplus;
 pub mod hook;

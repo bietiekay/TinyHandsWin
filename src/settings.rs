@@ -77,13 +77,19 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, Once};
 
 use windows::core::{BOOL, PWSTR, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, INITCOMMONCONTROLSEX_ICC,
     InitCommonControlsEx, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TCM_GETCURSEL,
     TCM_INSERTITEMW, TCM_SETCURSEL, TAB_CONTROL_ITEM_STATE, TCIF_TEXT, TCITEMW,
+};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    OPEN_FILENAME_FLAGS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
@@ -188,6 +194,10 @@ pub struct SettingsState {
     pub pinned: Vec<String>,
     /// Custom hands as (id, name) pairs, display order.
     pub custom_styles: Vec<(String, String)>,
+    /// Auto-discovery errors: one user-facing line per invalid
+    /// `hand_*.png` file found in the assets folder at startup
+    /// (empty while the assets folder is clean).
+    pub discovery_errors: Vec<String>,
 }
 
 /// The settings window (created once per app run, hidden until `open`).
@@ -250,6 +260,7 @@ pub struct Settings {
     clear_label_static: HWND,
     shortcut_error_static: HWND,
     _hands_error_static: HWND,
+    _discovery_errors_static: HWND,
     _about_static: HWND,
     _license_static: HWND,
     _reference_static: HWND,
@@ -511,66 +522,38 @@ fn restore_recorder_buttons() {
     }
 }
 
-// comdlg32 `GetOpenFileNameW` + `OPENFILENAMEW` (commctrl.h): the
-// `Win32_UI_Controls::Dialogs` module of windows-rs 0.61.3 is not in
-// this build's feature set, so the entry point is declared directly
-// with the same `raw-dylib` link attribute the crate's `link!` macro
-// uses (the `login.rs` advapi32 pattern).
-const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
-const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-const OFN_HIDEREADONLY: u32 = 0x0000_0004;
-
-/// x64 `OPENFILENAMEW` (commctrl.h layout; the `hotkey`/`__align`
-/// union is 8 bytes wide on 64-bit).
-#[repr(C)]
-#[derive(Default)]
-struct OpenFileNameW {
-    l_struct_size: u32,
-    hwnd_owner: *mut core::ffi::c_void,
-    h_instance: *mut core::ffi::c_void,
-    lpstr_filter: *const u16,
-    lpstr_custom_filter: *mut u16,
-    n_max_cust_filter: u32,
-    n_filter_index: u32,
-    lpstr_file: *mut u16,
-    n_max_file: u32,
-    n_max_file_title: u32,
-    lpstr_file_title: *mut u16,
-    lpstr_initial_dir: *const u16,
-    lpstr_title: *const u16,
-    flags: u32,
-    hotkey: u32,
-    _align: u64,
-    lp_custom: isize,
-    flags_ex: u32,
-    lpstr_ofn_title: *const u16,
-    n_cfile_filter: u32,
-    lpstr_defer_load: *const u16,
-    lpstr_alias: *const u16,
-}
-
-#[link(name = "comdlg32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
-extern "system" {
-    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
-}
-
 /// The PNG open dialog (reference "Make your own…" picker).
+///
+/// Uses the windows crate's typed `OPENFILENAMEW` + `GetOpenFileNameW`
+/// (`Win32_UI_Controls_Dialogs`). The previous hand-rolled struct had
+/// the field order wrong from offset 60 on (`flags` at 88 instead of
+/// 92): comdlg32 then read a garbage `lpstrTitle` pointer (the low
+/// word of the title string's address) and `GetOpenFileNameW` returned
+/// 0 immediately without showing the dialog — an isolated probe with
+/// that layout even crashed with a stack-buffer overrun.
 fn pick_png_file(owner: HWND) -> Option<PathBuf> {
     let mut file = vec![0u16; 260];
     let filter = wide("PNG images\0*.png\0All files\0*.*\0");
     let title = wide("Choose a hand image (PNG with a transparent background)");
-    let mut ofn = OpenFileNameW::default();
-    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
-    ofn.hwnd_owner = owner.0;
-    ofn.lpstr_filter = filter.as_ptr();
-    ofn.lpstr_file = file.as_mut_ptr();
-    ofn.n_max_file = file.len() as u32;
-    ofn.lpstr_title = title.as_ptr();
-    ofn.flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    let mut ofn = OPENFILENAMEW::default();
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+    ofn.lpstrFile = PWSTR(file.as_mut_ptr());
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrTitle = PCWSTR(title.as_ptr());
+    ofn.Flags = OPEN_FILENAME_FLAGS(
+        OFN_FILEMUSTEXIST.0 | OFN_PATHMUSTEXIST.0 | OFN_HIDEREADONLY.0,
+    );
     // SAFETY: a fully populated OPENFILENAMEW with a NUL-terminated
     // file buffer of the declared size.
     let ok = unsafe { GetOpenFileNameW(std::ptr::addr_of_mut!(ofn)) };
-    if ok == 0 {
+    if !ok.as_bool() {
+        // Diagnostic: distinguish user cancel from a dialog error.
+        crate::log::log(&format!(
+            "pick_png_file: GetOpenFileNameW -> false (win32 error {})",
+            unsafe { GetLastError().0 }
+        ));
         return None; // cancelled or dialog error
     }
     let end = file.iter().position(|&c| c == 0).unwrap_or(file.len() - 1);
@@ -734,6 +717,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         ID_HELP_BTN => push_change(SettingsChange::OpenHelp),
                         ID_ADD_HAND => {
                             if let Some(path) = pick_png_file(hwin(r.add_hand)) {
+                                crate::log::log(&format!(
+                                    "add hand: picker selected {}",
+                                    path.display()
+                                ));
                                 match custom_hands::add(&path) {
                                     Ok(hand) => {
                                         set_text(
@@ -1292,6 +1279,15 @@ impl Settings {
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
             28, 172, 404, 32, 0, instance,
         )?;
+        // Auto-discovery errors: one line per invalid `hand_*.png` in
+        // the assets folder (populated in "Populate from state" below;
+        // empty text while the assets folder is clean).
+        let discovery_errors = create_child(
+            hwnd, "Static",
+            "",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            28, 208, 404, 48, 0, instance,
+        )?;
         let hands_group = create_child(
             hwnd, "Button", "Your hands",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
@@ -1433,12 +1429,12 @@ impl Settings {
             [pin_list, pin_reset_btn, pin_hint, toolbar_group,
              none, none, none, none, none, none],
             [hands_list, add_hand, remove_hand, hands_error, hands_group,
-             none, none, none, none, none],
+             discovery_errors, none, none, none, none],
             [login_check, render_static, render_combo, help_btn,
              about_static, license_static, reference_static, reset_btn,
              general_group, none],
         ];
-        let tab_counts: [i32; TAB_COUNT] = [5, 7, 4, 8, 4, 5, 9];
+        let tab_counts: [i32; TAB_COUNT] = [5, 7, 4, 8, 4, 6, 9];
         set_tab_visibility(&tab_controls, &tab_counts, 0, keepshand_check, interact_on);
         fill_combo(style_combo, &style_titles_with_marker(state), &state.style_ids, &state.current_style);
         let ink_ids = std::iter::once(styles::INK_MATCH.to_string())
@@ -1497,6 +1493,16 @@ impl Settings {
             (state.toggle_label.clone(), state.clear_label.clone());
         if let Some(err) = &state.shortcut_error {
             set_text(shortcut_error, err);
+        }
+        // Auto-discovery errors (invalid `hand_*.png` files in the
+        // assets folder at startup), one per line; the static stays
+        // empty while the assets folder is clean.
+        if !state.discovery_errors.is_empty() {
+            let mut lines = state.discovery_errors.iter().take(3).cloned().collect::<Vec<_>>();
+            if state.discovery_errors.len() > 3 {
+                lines.push(format!("... ({} more)", state.discovery_errors.len() - 3));
+            }
+            set_text(discovery_errors, &lines.join("\n"));
         }
         if let Ok(mut reg) = REGISTRY.lock() {
             *reg = Some(ChildRegistry {
@@ -1579,6 +1585,7 @@ impl Settings {
             clear_label_static: clear_label,
             shortcut_error_static: shortcut_error,
             _hands_error_static: hands_error,
+            _discovery_errors_static: discovery_errors,
             _about_static: about_static,
             _license_static: license_static,
             _reference_static: reference_static,

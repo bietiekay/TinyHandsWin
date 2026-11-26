@@ -164,9 +164,15 @@ impl Prefs {
     /// (unknown style/sound/interact/ink ids fall back to defaults).
     pub fn validate(&mut self) {
         self.pointer_size = styles::clamp_pointer_size(self.pointer_size);
-        // A custom hand id is valid while its file is registered
-        // (deleted hands fall back to the default).
-        if !styles::known(&self.pointer_style) && !crate::custom_hands::exists(&self.pointer_style) {
+        // A custom hand id is valid while its file is registered, and a
+        // discovered assets-folder hand (`hand_<id>.png`) is valid while
+        // registered (see `discovery::register` in `App::new`, which
+        // runs before this first validation); deleted/removed hands
+        // fall back to the default.
+        if !styles::known(&self.pointer_style)
+            && !crate::custom_hands::exists(&self.pointer_style)
+            && !crate::discovery::is_registered(&self.pointer_style)
+        {
             self.pointer_style = styles::DEFAULT_STYLE.to_string();
         }
         if !styles::SOUND_CHOICES.contains(&self.sound_choice.as_str()) {
@@ -186,8 +192,16 @@ impl Prefs {
         {
             self.ink_choice = styles::INK_MATCH.to_string();
         }
-        self.pinned_styles
-            .retain(|s| styles::known(s) || crate::custom_hands::exists(s));
+        // Pinned rows survive while the style still exists: built-in,
+        // a registered custom hand, or a registered discovered
+        // assets-folder hand.
+        self.pinned_styles.retain(
+            |s| {
+                styles::known(s)
+                    || crate::custom_hands::exists(s)
+                    || crate::discovery::is_registered(s)
+            },
+        );
         if self.pinned_styles.is_empty() {
             self.pinned_styles =
                 styles::DEFAULT_PINNED.iter().map(|s| s.to_string()).collect();

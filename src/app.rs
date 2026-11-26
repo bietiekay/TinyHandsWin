@@ -53,6 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::armview::{ArmView, LaserPose, Pose};
 use crate::custom_hands;
+use crate::discovery;
 use crate::gdiplus::HandImage;
 use crate::hotkeys;
 use crate::capture::CaptureOverlay;
@@ -311,13 +312,31 @@ impl App {
             std::process::id()
         ));
         let gdip = gdiplus::init()?;
+
+        // Auto-discover extra hand assets in the assets folder (every
+        // `hand_<id>.png` beyond the built-ins) before the settings
+        // load, so `Prefs::validate` accepts a saved style that is a
+        // discovered id. GDI+ must be up (HandImage::load).
+        let assets_dir = paths::assets_dir();
+        let built_in_ids = std::collections::HashSet::from_iter(
+            styles::STYLES.iter().map(|s| s.id.to_string()),
+        );
+        let (found_hands, found_errors) =
+            discovery::discover(&assets_dir, &built_in_ids);
+        log::log(&format!(
+            "assets discovery: {} valid hand(s), {} invalid file(s) in {}",
+            found_hands.len(),
+            found_errors.len(),
+            assets_dir.display()
+        ));
+        discovery::register(found_hands, found_errors);
+
         let prefs = Prefs::load();
 
         // Startup asset diagnostic (makes "no hand rendering" reports
         // diagnosable): log the resolved assets dir and whether the
         // default hand asset is present. A missing file here is the
         // usual reason the hand stays invisible (see `asset()`).
-        let assets_dir = paths::assets_dir();
         match styles::asset_name(&prefs.pointer_style) {
             Some(name) => {
                 let p = paths::asset_path(&name);
@@ -1064,7 +1083,7 @@ impl App {
 
     /// Switch the pointer style (toolbar button, settings combo).
     pub fn set_style(&mut self, id: &str) {
-        if !(styles::known(id) || custom_hands::exists(id))
+        if !(styles::known(id) || custom_hands::exists(id) || discovery::is_registered(id))
             || id == self.prefs.pointer_style.as_str()
         {
             return;
@@ -1262,6 +1281,11 @@ impl App {
             style_ids.push(c.id.clone());
             style_titles.push(c.name.clone());
         }
+        // Discovered assets-folder hands last (auto-discovery).
+        for d in discovery::list() {
+            style_ids.push(d.id.clone());
+            style_titles.push(d.title.clone());
+        }
         SettingsState {
             style_ids,
             style_titles,
@@ -1287,6 +1311,7 @@ impl App {
                 .iter()
                 .map(|c| (c.id.clone(), c.name.clone()))
                 .collect(),
+            discovery_errors: discovery::error_lines(),
         }
     }
 
@@ -1633,10 +1658,15 @@ impl App {
     /// (`custom-<id>.png`, same 1024×1536 canvas geometry).
     fn asset(&mut self, id: &str) -> Option<&HandAsset> {
         if !self.assets.contains_key(id) {
+            // Built-ins from `assets/`, custom hands from the hands
+            // dir, discovered hands (assets `hand_*.png` beyond the
+            // built-ins) from their assets path.
             let path: Option<std::path::PathBuf> = if let Some(name) = styles::asset_name(id) {
                 Some(paths::asset_path(&name))
             } else if styles::is_custom(id) {
                 Some(custom_hands::hand_path(id))
+            } else if let Some(p) = discovery::path_for(id) {
+                Some(p)
             } else {
                 None
             };
