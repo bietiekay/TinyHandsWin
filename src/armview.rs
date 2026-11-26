@@ -2,7 +2,9 @@
 //! animation, laser pose.
 //!
 //! 1:1 port of the geometry in `ArmView.swift` from the macOS reference
-//! app (`tinyhands-mac-reference/Sources/TinyHand/ArmView.swift`).
+//! app (`Sources/TinyHand/ArmView.swift` in `nilbuild/tinyhand` on
+//! GitHub; a local reference copy may be kept in the gitignored
+//! `tinyhands-mac-reference/` folder).
 //! Screen coordinates, y down. The arm emerges from below the bottom
 //! edge of the screen: the grip point sits at
 //! `(gripX, screenH + 0.12·screenH)` and the rod+hand are rotated so

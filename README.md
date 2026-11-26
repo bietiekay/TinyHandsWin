@@ -16,10 +16,12 @@ same hand-pointing world (all 36 hand styles + laser dot), the same
 drawing behaviour and the same hotkeys, as a native Windows app
 (Rust + Win32/GDI+).
 
-> **Reference app:** The original repository lives, unmodified, in
-> [`tinyhands-mac-reference/`](tinyhands-mac-reference/). All hand
-> PNGs, tap sounds and tray icons come straight from the original
-> app (MIT, Copyright Kamran Ahmed — see [LICENSE](LICENSE)).
+> **Reference app:** the original TinyHand for macOS (Kamran Ahmed,
+> [`nilbuild/tinyhand`](https://github.com/nilbuild/tinyhand), MIT).
+> All hand PNGs, tap sounds and tray icons come straight from the
+> original app (MIT, Copyright Kamran Ahmed — see [LICENSE](LICENSE)).
+> A local reference copy may be kept in `tinyhands-mac-reference/`
+> (gitignored; it is not part of this repository).
 > The analysis of the original app is in [`docs/`](docs/), the
 > macOS→Windows mapping incl. documented deviations in
 > [`docs/PORTING.md`](docs/PORTING.md).

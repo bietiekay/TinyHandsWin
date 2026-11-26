@@ -1332,7 +1332,7 @@ impl Settings {
         )?;
         let reference_static = create_child(
             hwnd, "Static",
-            "A port of the original TinyHand for macOS (tinyhands-mac-reference)",
+            "A port of the original TinyHand for macOS (github.com/nilbuild/tinyhand)",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
             28, 198, 404, 16, 0, instance,
         )?;

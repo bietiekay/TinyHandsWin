@@ -1,7 +1,9 @@
 //! Pointer styles — 36 built-in hand styles + laser dot.
 //!
 //! 1:1 port of `PointerStyle.swift` from the macOS reference app
-//! (`tinyhands-mac-reference/Sources/TinyHand/PointerStyle.swift`).
+//! (`Sources/TinyHand/PointerStyle.swift` in `nilbuild/tinyhand` on
+//! GitHub; a local reference copy may be kept in the gitignored
+//! `tinyhands-mac-reference/` folder).
 //! All hand assets are the unmodified PNGs from the original app
 //! (MIT-licensed, see `LICENSE`), loaded from `assets/hand_<id>.png`.
 

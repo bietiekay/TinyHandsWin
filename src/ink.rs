@@ -2,7 +2,9 @@
 //! the midpoint-quadratic smoothing path construction.
 //!
 //! 1:1 port of `Ink.swift` from the macOS reference app
-//! (`tinyhands-mac-reference/Sources/TinyHand/Ink.swift`):
+//! (`Sources/TinyHand/Ink.swift` in `nilbuild/tinyhand` on GitHub;
+//! a local reference copy may be kept in the gitignored
+//! `tinyhands-mac-reference/` folder):
 //! - a stroke starts at the original mouse-down position (after a
 //!   `DRAW_START_DRAG_PT` drag distance from the down point),
 //! - points are only appended at ≥ `POINT_MIN_DIST` distance,

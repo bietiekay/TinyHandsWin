@@ -33,8 +33,10 @@ assets folder (`src/discovery.rs`, startup scan; the repo ships
 ## 1. Goal
 
 Implement the features of the reference app **TinyHand** (macOS,
-Swift, MIT — `tinyhands-mac-reference/`, original: *Kamran Ahmed,
-`nilbuild/tinyhand`*) as a **native Windows app**: a small hand on a
+Swift, MIT — original: *Kamran Ahmed,
+[`nilbuild/tinyhand`](https://github.com/nilbuild/tinyhand)*; a local
+reference copy may be kept in the gitignored `tinyhands-mac-reference/`)
+as a **native Windows app**: a small hand on a
 stick that points at the screen; clicks become "tiny taps" (nothing
 underneath gets clicked), hold+drag draws ink strokes, and
 option-click (Alt-click on Windows) lets a real click through.

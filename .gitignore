@@ -13,3 +13,7 @@
 /C.png
 /E.png
 /render_test.png
+
+# Lokale Referenzkopie der macOS-Referenzapp (gitignore — bleibt lokal,
+# Original: https://github.com/nilbuild/tinyhand)
+/tinyhands-mac-reference/

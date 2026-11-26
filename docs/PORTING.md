@@ -1,14 +1,17 @@
 # PORTING.md — Windows port of the TinyHand reference
 
 This document describes how the features of the macOS reference app
-(**TinyHand** for macOS, MIT licensed, source under
-`tinyhands-mac-reference/` in this repo) were transferred to the
-native Windows app **TinyHandsWin** (Rust + Win32, `windows` crate
-0.61.3). It is the central reference for the module documentation
+(**TinyHand** for macOS, MIT licensed, source at
+[`nilbuild/tinyhand`](https://github.com/nilbuild/tinyhand); a local
+reference copy may be kept in the gitignored `tinyhands-mac-reference/`)
+were transferred to the native Windows app **TinyHandsWin** (Rust +
+Win32, `windows` crate 0.61.3). It is the central reference for the module documentation
 (all `//!` headers point here) and for all documented deviations
 from the reference.
 
-- **Original app:** TinyHand (macOS, Swift) — `tinyhands-mac-reference/`
+- **Original app:** TinyHand (macOS, Swift) —
+  [`nilbuild/tinyhand`](https://github.com/nilbuild/tinyhand) (local
+  reference copy: `tinyhands-mac-reference/`, gitignored)
 - **Port:** TinyHandsWin (Windows, Rust) — `src/`
 - **License:** MIT — the original license was carried over into
   `LICENSE`; the assets (36 hand PNGs + the discovered demo asset

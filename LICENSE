@@ -25,8 +25,9 @@ SOFTWARE.
 
 Note on the original work:
 This project contains a port of the TinyHand macOS application by Kamran
-Ahmed. The original source is preserved in `tinyhands-mac-reference/`
-(the `nilbuild/tinyhand` codebase, MIT-licensed). The hand pointer assets
+Ahmed. The original source lives in the `nilbuild/tinyhand` codebase
+(MIT-licensed, github.com/nilbuild/tinyhand; a local reference copy may
+be kept in the gitignored `tinyhands-mac-reference/` folder). The hand pointer assets
 (`assets/hand_*.png`), the tap sounds (`assets/sounds/tap_*.wav`) and the
 menu bar / tray icons (`assets/menubar_*.png`) are reused unmodified from
 the original work under the MIT license above.

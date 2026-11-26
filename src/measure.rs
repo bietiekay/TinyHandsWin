@@ -2,7 +2,9 @@
 //! hand+stick PNG into hand and rod regions.
 //!
 //! 1:1 port of `HandAsset.measure` in
-//! `tinyhands-mac-reference/Sources/TinyHand/PointerStyle.swift`
+//! `Sources/TinyHand/PointerStyle.swift` in `nilbuild/tinyhand` on
+//! GitHub (a local reference copy may be kept in the gitignored
+//! `tinyhands-mac-reference/` folder)
 //! (threshold `alpha > 128`, fist/wrist/handle rules, normalized
 //! coordinates). The function is pure: it operates on an 8-bit alpha
 //! row buffer (row 0 = top of the image, `w` pixels per row, y down),
