@@ -47,7 +47,7 @@ pub const LASER_CORE_FRAC: f32 = 0.45;
 pub const LASER_GLOW_FRAC: f32 = 2.2;
 
 /// A computed arm pose (all values in screen pixels, y down).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
     /// Grip point (below the bottom screen edge).
     pub grip: Pt,
@@ -75,7 +75,7 @@ pub struct Pose {
 }
 
 /// Laser pose (radius + cursor position).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaserPose {
     pub r: f32,
     pub x: f32,

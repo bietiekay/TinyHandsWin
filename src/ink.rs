@@ -17,6 +17,8 @@
 //! Rendering (GDI+) lives in `render.rs`; this module is pure and
 //! unit-testable.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::types::Pt;
 
 /// Fade duration in seconds (reference `fadeDuration = 0.6`).
@@ -32,6 +34,11 @@ pub const FADE_DELAY_MIN: f64 = 0.5;
 /// One finished (frozen) stroke.
 #[derive(Debug, Clone)]
 pub struct Stroke {
+    /// Process-wide unique id, assigned at `Ink::end` (render-cache key
+    /// component — a frozen stroke's `points` Vec can be freed and its
+    /// heap address reused for a later allocation, so pointer/length
+    /// alone are not a safe identity; see `rcache::StrokeKey`).
+    pub id: u64,
     /// Stroke points in screen coordinates (y down), start included.
     pub points: Vec<Pt>,
     /// Seconds since the epoch when the stroke was frozen.
@@ -39,6 +46,10 @@ pub struct Stroke {
     /// Fade delay in seconds; `0.0` means "keep forever".
     pub fade_delay: f64,
 }
+
+/// Process-wide stroke counter (monotonic; wraps after 2^64 strokes,
+/// i.e. never in practice).
+static STROKE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl Stroke {
     /// Current opacity: 1.0 while visible, easing to 0.0 during the
@@ -124,7 +135,12 @@ impl Ink {
         } else {
             (fade_seconds as f64).max(FADE_DELAY_MIN)
         };
-        self.strokes.push(Stroke { points, ended_at: now, fade_delay });
+        self.strokes.push(Stroke {
+            id: STROKE_SEQ.fetch_add(1, Ordering::SeqCst),
+            points,
+            ended_at: now,
+            fade_delay,
+        });
     }
 
     /// Drop the active stroke and remove all frozen strokes

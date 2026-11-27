@@ -65,6 +65,7 @@ use crate::measure::HandMetrics;
 use crate::overlay::Overlay;
 use crate::paths;
 use crate::prefs::Prefs;
+use crate::rcache::RenderCache;
 use crate::render::{self, FrameState};
 use crate::settings::{Settings, SettingsChange, SettingsState};
 use crate::sound;
@@ -241,10 +242,13 @@ impl Renderer {
 
     /// Render one frame: the GDI+ mode draws through the frame-buffer
     /// closure; the capture mode drives its own D2D device context.
-    fn render(&mut self, frame: &FrameState) -> io::Result<()> {
+    /// The shared render cache (stroke paths, constant pens and
+    /// brushes) lives on the `App` so both renderers use the same
+    /// entries.
+    fn render(&mut self, frame: &FrameState, cache: &mut RenderCache) -> io::Result<()> {
         match self {
-            Renderer::Gdi(o) => o.render_frame(|g| render::draw_frame(g, frame)),
-            Renderer::Capture(c) => c.render_frame(frame),
+            Renderer::Gdi(o) => o.render_frame(|g| render::draw_frame(g, frame, cache)),
+            Renderer::Capture(c) => c.render_frame(frame, cache),
         }
     }
 }
@@ -255,13 +259,17 @@ pub struct App {
     // declaration order, and `HandImage::drop` calls GdipDisposeImage,
     // which must run while GDI+ is still up (dropping `gdip` calls
     // GdiplusShutdown; a GDI+ call afterwards is an access violation).
+    // `render_cache` and `renderer` hold GDI+ objects as well (cached
+    // paths/brushes/bitmaps, the persistent per-DC graphics), so they
+    // are declared before `gdip` too.
     assets: HashMap<String, HandAsset>,
+    render_cache: RenderCache,
+    renderer: Option<Renderer>,
     gdip: GdiPlus,
     prefs: Prefs,
     main_hwnd: HWND,
     hook_shared: Arc<HookShared>,
     hook_installed: bool,
-    renderer: Option<Renderer>,
     toolbar: Option<Toolbar>,
     tray: Option<Tray>,
     settings: Option<Settings>,
@@ -392,12 +400,13 @@ impl App {
         let mut app = App {
             mode,
             assets: HashMap::new(),
+            render_cache: RenderCache::new(),
+            renderer: None,
             gdip,
             prefs,
             main_hwnd,
             hook_shared,
             hook_installed: false,
-            renderer: None,
             toolbar: None,
             tray: None,
             settings: None,
@@ -793,7 +802,7 @@ impl App {
             laser,
             show_shadow,
         };
-        if let Err(e) = renderer.render(&frame) {
+        if let Err(e) = renderer.render(&frame, &mut self.render_cache) {
             if !self.present_err_logged {
                 log::log(&format!("present failed: {e}"));
                 self.present_err_logged = true;
@@ -1185,7 +1194,7 @@ impl App {
             // present + wait for the DWM composition, so a screen
             // capture right after sees a fresh, visible frame.
             Renderer::Capture(c) => {
-                if let Err(e) = c.render_frame_sync(&frame) {
+                if let Err(e) = c.render_frame_sync(&frame, &mut self.render_cache) {
                     if !self.present_err_logged {
                         log::log(&format!("capture force-render failed: {e}"));
                         self.present_err_logged = true;

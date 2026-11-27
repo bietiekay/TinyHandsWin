@@ -49,6 +49,7 @@ pub mod measure;
 pub mod overlay;
 pub mod paths;
 pub mod prefs;
+pub mod rcache;
 pub mod render;
 pub mod render_test;
 pub mod settings;

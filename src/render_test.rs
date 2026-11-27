@@ -41,6 +41,7 @@ use crate::gdiplus::{self, Framebuffer, HandImage};
 use crate::ink::Ink;
 use crate::measure::HandMetrics;
 use crate::paths;
+use crate::rcache::RenderCache;
 use crate::render;
 use crate::styles;
 use crate::types::Pt;
@@ -88,6 +89,11 @@ pub fn run(out_path: &str) -> i32 {
             return 3;
         }
     };
+
+    // The shared render cache (cached stroke paths, constant pens and
+    // brushes) — declared after `_gdip` so it drops while GDI+ is
+    // still up.
+    let mut cache = RenderCache::new();
 
     // The reference ArmView uses `Preferences.pointerSize` (default
     // 0.13; the test process has no user defaults).
@@ -201,7 +207,7 @@ pub fn run(out_path: &str) -> i32 {
             laser,
             show_shadow: false,
         };
-        render::draw_frame(g, &frame);
+        render::draw_frame(g, &frame, &mut cache);
 
         // Marker centred on the target (all styles except the laser;
         // reference 0.95/0.8/0.1 @ 1 → 0xFFF2CC1A).

@@ -77,12 +77,21 @@
 //! the swap-chain buffer roles swap, so every frame re-acquires the
 //! current back buffer (`GetBuffer(0)`) and binds a fresh
 //! `ID2D1DeviceContext` to it; the context is dropped again after
-//! `Present`. Per-frame churn (one bitmap upload) is the accepted cost
-//! in this environment.
+//! `Present`.
+//!
+//! **Idle-skip**: the mode still renders on every tick (the window IS
+//! the background), but a frame whose composite would be byte-identical
+//! to the last presented one — no background recapture (throttled to
+//! `BG_REFRESH_SECS`) and no change in pose, laser, or ink (see
+//! `FrameSig`) — re-presents the cached D2D bitmap and skips the
+//! full-screen `BitBlt`, the CPU/GDI+ composites and the `CreateBitmap`
+//! upload. The per-frame churn remains only while something actually
+//! moves.
 
 use std::io;
 use std::mem::ManuallyDrop;
 use std::ptr;
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -131,9 +140,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::armview::LASER_CORE_FRAC;
-use crate::gdiplus;
+use crate::armview::{LASER_CORE_FRAC, LaserPose, Pose};
+use crate::gdiplus::{self, PersistentGraphics};
 use crate::log;
+use crate::rcache;
 use crate::render::{self, FrameState};
 use crate::styles;
 use crate::types::Rect;
@@ -232,6 +242,10 @@ pub struct CaptureOverlay {
     // uploaded and presented.
     screen_dc: HDC,
     mem_dc: HDC,
+    /// Persistent GDI+ graphics over `mem_dc` for the per-frame ink
+    /// composite (created once, flushed per frame — no per-frame
+    /// `GdipCreateFromHDC`/`GdipDeleteGraphics` churn).
+    persistent: PersistentGraphics,
     bg_hbm: HBITMAP,
     bg_bits: *mut core::ffi::c_void,
     bg_pitch: u32,
@@ -249,7 +263,47 @@ pub struct CaptureOverlay {
     /// The hand pixels as premultiplied `0xAARRGGBB`, cached per asset
     /// (keyed by the `GpImage` pointer) for the CPU strip compositing.
     hand_px_cache: Option<(u64, Vec<u32>)>,
+    /// The D2D bitmap of the last presented composite (a copy of the
+    /// work DIB at composite time). When the next frame's composite
+    /// would be byte-identical (no background recapture, no
+    /// pose/laser/ink change) this bitmap is re-presented instead of
+    /// re-running the full-screen BitBlt, the CPU/GDI+ composites and
+    /// the `CreateBitmap` upload — see [`Self::update_background`].
+    last_bitmap: Option<ID2D1Bitmap1>,
+    /// Signature of the last presented composite (the change detector
+    /// for the reuse path above).
+    last_sig: Option<FrameSig>,
     present_err_logged: bool,
+}
+
+/// Identity of one composite: everything that would change the work
+/// DIB's pixels. Two frames with equal signatures and no background
+/// recapture produce byte-identical DIBs, so the cached D2D bitmap can
+/// be presented again without re-compositing.
+///
+/// `pose`/`laser` compare by value (the app only stores a new pose when
+/// the quantized pose actually changed, so repeated frames carry
+/// bit-identical values). Each frozen stroke is keyed by its points
+/// allocation + length + scheduling values + the current fade alpha
+/// byte — the last term changes every frame while a fade runs, so
+/// fading strokes still re-composite every frame; settled or
+/// permanent strokes do not.
+#[derive(Clone, PartialEq)]
+struct FrameSig {
+    /// App-time of the last live-desktop capture (changes on every
+    /// real background refresh).
+    bg_refresh_at: f64,
+    pointer_hidden: bool,
+    show_shadow: bool,
+    pose: Option<Pose>,
+    laser: Option<LaserPose>,
+    ink_color: u32,
+    ink_width: f32,
+    /// (stroke id, points ptr, points len, ended_at, fade_delay, alpha
+    /// byte).
+    strokes: Vec<(u64, usize, usize, f64, f64, u32)>,
+    /// Active stroke: (points ptr, points len).
+    active: Option<(usize, usize)>,
 }
 
 impl CaptureOverlay {
@@ -579,6 +633,7 @@ impl CaptureOverlay {
             d2d_device,
             screen_dc,
             mem_dc,
+            persistent: PersistentGraphics::new(mem_dc),
             bg_hbm,
             bg_bits,
             bg_pitch,
@@ -589,6 +644,8 @@ impl CaptureOverlay {
             last_bg_refresh: 0.0,
             last_presented_probes: Vec::new(),
             hand_px_cache: None,
+            last_bitmap: None,
+            last_sig: None,
             present_err_logged: false,
         })
     }
@@ -709,10 +766,16 @@ impl CaptureOverlay {
             self.clean_hbm = clean_hbm;
             self.clean_bits = clean_bits;
             self.clean_pitch = bg_pitch;
+            // The rebuilt clean DIB is zeroed (alpha 0) until the next
+            // refresh; force it opaque so the next copy is correct.
+            fix_alpha_opaque(clean_bits, screen.w, screen.h);
             MoveWindow(self.hwnd, screen.x, screen.y, screen.w, screen.h, true)
         }
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("MoveWindow failed: {e}")))?;
         self.frame = screen;
+        // The previous composite bitmap no longer matches the new size.
+        self.last_bitmap = None;
+        self.last_sig = None;
         Ok(())
     }
 
@@ -733,10 +796,26 @@ impl CaptureOverlay {
         &mut self,
         ctx: &ID2D1DeviceContext,
         frame: &FrameState,
+        cache: &mut rcache::RenderCache,
     ) -> Option<ID2D1Bitmap1> {
         self.refresh_background(frame.now);
+        let sig = self.frame_sig(frame);
+        if self.last_sig.as_ref() == Some(&sig) {
+            // Nothing changed since the last presented composite: the
+            // background refresh was throttled away and no pose, laser
+            // or ink value moved, so the work DIB would be
+            // byte-identical. Re-present the cached D2D bitmap and skip
+            // the full-screen BitBlt, the composites and the
+            // `CreateBitmap` upload. The stored probe pixels still
+            // describe the presented content, so the hidden-state
+            // detection and the present-wait keep working.
+            return self.last_bitmap.clone();
+        }
         // Copy the (clean) live-desktop capture into the work DIB that
-        // carries this frame's composite.
+        // carries this frame's composite. The clean DIB's alpha was
+        // forced opaque at capture time (`refresh_background`), and the
+        // BitBlt copies raw bytes — so the work DIB is opaque (A=255)
+        // again after the copy, without a per-frame alpha pass.
         unsafe {
             let _ = BitBlt(
                 self.mem_dc,
@@ -753,8 +832,7 @@ impl CaptureOverlay {
         // The whole overlay is composited into the DIB (ink → arm
         // shadow → arm → laser, the reference layer order) before the
         // single `DrawBitmap` below — see render_frame.
-        self.make_dib_opaque();
-        composite_ink_dib(self.mem_dc, frame);
+        self.composite_ink(frame, cache);
         if !frame.pointer_hidden {
             self.composite_arm(frame);
             composite_laser_dib(
@@ -779,7 +857,7 @@ impl CaptureOverlay {
             bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
             colorContext: ManuallyDrop::new(None),
         };
-        unsafe {
+        let bitmap = unsafe {
             ctx.CreateBitmap(
                 D2D_SIZE_U {
                     width: self.frame.w as u32,
@@ -790,21 +868,59 @@ impl CaptureOverlay {
                 ptr::addr_of!(props),
             )
             .ok()
+        };
+        // Remember the presented composite for the next frame's
+        // identity check (only when the bitmap was actually created —
+        // a failed upload must not poison the signature cache).
+        if bitmap.is_some() {
+            self.last_bitmap = bitmap.clone();
+            self.last_sig = Some(sig);
+        }
+        bitmap
+    }
+
+    /// The change detector for the composite — see [`FrameSig`].
+    fn frame_sig(&self, frame: &FrameState) -> FrameSig {
+        let mut strokes = Vec::with_capacity(frame.ink.strokes().len());
+        for s in frame.ink.strokes() {
+            strokes.push((
+                s.id,
+                s.points.as_ptr() as usize,
+                s.points.len(),
+                s.ended_at,
+                s.fade_delay,
+                (s.alpha(frame.now) * 255.0) as u32,
+            ));
+        }
+        FrameSig {
+            bg_refresh_at: self.last_bg_refresh,
+            pointer_hidden: frame.pointer_hidden,
+            show_shadow: frame.show_shadow,
+            pose: frame.pose,
+            laser: frame.laser,
+            ink_color: frame.ink.color,
+            ink_width: frame.ink.width,
+            active: frame.ink.active_points().map(|p| (p.as_ptr() as usize, p.len())),
+            strokes,
         }
     }
 
-    /// Force the DIB's alpha channel fully opaque: `BitBlt` copies the
-    /// screen DC's unused high byte (0) into alpha, and both the GDI+
-    /// ink pass and the CPU compositing must blend against an opaque
-    /// (A=255) background.
-    fn make_dib_opaque(&self) {
-        unsafe {
-            let n = (self.frame.w as usize) * (self.frame.h as usize) * 4;
-            let base = self.bg_bits as *mut u8;
-            for i in (3..n).step_by(4) {
-                *base.add(i) = 255;
-            }
-        }
+    /// The ink layer, drawn into the work DIB with the persistent
+    /// GDI+ graphics (the same drawing code as the GDI+ overlay mode —
+    /// `render::draw_ink`, cached stroke paths included): the
+    /// `GpGraphics` writes into the memory DC that currently has the
+    /// DIB section selected.
+    fn composite_ink(&mut self, frame: &FrameState, cache: &mut rcache::RenderCache) {
+        let g = match self.persistent.graphics() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let _ = gdiplus::set_smoothing_mode(
+            g,
+            windows::Win32::Graphics::GdiPlus::SmoothingModeAntiAlias,
+        );
+        let _ = render::draw_ink(g, frame, cache);
+        let _ = gdiplus::flush_graphics(g);
     }
 
     /// The arm — 3-pass silhouette shadow, then the rod + hand strips —
@@ -920,7 +1036,13 @@ impl CaptureOverlay {
     /// Every frame therefore re-acquires the current back buffer and
     /// binds a fresh `ID2D1DeviceContext` to it (the `d2danddxgi`
     /// sample pattern); the context is dropped again after `Present`.
-    pub fn render_frame(&mut self, frame: &FrameState) -> io::Result<()> {
+    pub fn render_frame(
+        &mut self,
+        frame: &FrameState,
+        cache: &mut rcache::RenderCache,
+    ) -> io::Result<()> {
+        let prof = profile_enabled();
+        let t0 = if prof { Some(Instant::now()) } else { None };
         let surface: IDXGISurface = {
             let sc = self
                 .swapchain
@@ -946,7 +1068,8 @@ impl CaptureOverlay {
         // frame reaches the presented image (proven by the capture
         // test's marker/yellow diagnostics), so the overlay layers are
         // rasterized on the CPU instead of as D2D draw calls.
-        let bg_bitmap = self.update_background(&ctx, frame);
+        let bg_bitmap = self.update_background(&ctx, frame, cache);
+        let t_bg = if prof { Some(Instant::now()) } else { None };
         unsafe {
             ctx.BeginDraw();
             let dst = D2D_RECT_F {
@@ -986,6 +1109,22 @@ impl CaptureOverlay {
             }
         }
         drop(ctx);
+        if prof {
+            let end = Instant::now();
+            let n = CAP_FRAME_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            CAP_BG_NS.fetch_add(t_bg.unwrap().duration_since(t0.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            CAP_PRESENT_NS.fetch_add(end.duration_since(t_bg.unwrap()).as_nanos() as u64, Ordering::Relaxed);
+            if n % 25 == 0 {
+                let ns = CAP_BG_NS.load(Ordering::Relaxed);
+                let np = CAP_PRESENT_NS.load(Ordering::Relaxed);
+                log::log(&format!(
+                    "prof capture: frames={} bg+composite={:.2}ms present+draw={:.2}ms",
+                    n,
+                    ns as f64 / n as f64 / 1e6,
+                    np as f64 / n as f64 / 1e6
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -995,8 +1134,12 @@ impl CaptureOverlay {
     /// content only becomes visible at the next composition pass, so a
     /// screen capture right after an async present would still show the
     /// previous composition; this makes harness captures deterministic.
-    pub fn render_frame_sync(&mut self, frame: &FrameState) -> io::Result<()> {
-        let r = self.render_frame(frame);
+    pub fn render_frame_sync(
+        &mut self,
+        frame: &FrameState,
+        cache: &mut rcache::RenderCache,
+    ) -> io::Result<()> {
+        let r = self.render_frame(frame, cache);
         if r.is_ok() {
             self.wait_until_presented();
         }
@@ -1070,6 +1213,17 @@ impl CaptureOverlay {
             );
         }
         self.last_bg_refresh = now;
+        // Force the clean DIB's alpha channel opaque once per refresh
+        // (the screen DC writes 0 into the unused high byte; BitBlt
+        // copies raw bytes). Every per-frame copy into the work DIB
+        // then carries A=255, so no per-frame alpha pass is needed.
+        fix_alpha_opaque(self.clean_bits, self.frame.w, self.frame.h);
+        if profile_enabled() {
+            log::log(&format!(
+                "capture bg refresh: {} ms",
+                start.elapsed().as_millis()
+            ));
+        }
     }
 
     /// The BGR value at (x, y) in a top-down 32bpp DIB, or None when
@@ -1174,6 +1328,9 @@ impl CaptureOverlay {
 
 impl Drop for CaptureOverlay {
     fn drop(&mut self) {
+        // Release the cached D2D composite bitmap before tearing the
+        // GDI/D3D pipeline down (COM refcount keeps it valid until then).
+        self.last_bitmap = None;
         unsafe {
             // Drop the swap chain BEFORE the window it presents to:
             // destroying an HWND that a live chain still references
@@ -1195,22 +1352,36 @@ impl Drop for CaptureOverlay {
 
 // ---- CPU compositing into the background DIB --------------------------
 
-/// The ink layer, drawn directly into the background DIB with GDI+
-/// (the same code path as the GDI+ overlay mode — `render::draw_ink`):
-/// the `GpGraphics` writes into the memory DC that currently has the
-/// DIB section selected.
-fn composite_ink_dib(mem_dc: HDC, frame: &FrameState) {
-    let g = match gdiplus::graphics_from_dc(mem_dc) {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let _ = gdiplus::set_smoothing_mode(
-        g,
-        windows::Win32::Graphics::GdiPlus::SmoothingModeAntiAlias,
-    );
-    let _ = render::draw_ink(g, frame);
-    let _ = gdiplus::finish_graphics(g, mem_dc);
+/// Force a top-down 32bpp DIB's alpha channel fully opaque (A=255).
+/// The screen DC's 32bpp pixels carry 0 in the unused high byte, and
+/// `BitBlt` copies raw bytes — so the alpha is fixed once per capture
+/// on the clean DIB, and every later `BitBlt` into the work DIB carries
+/// it (both the GDI+ ink pass and the CPU compositing must blend
+/// against an opaque background).
+fn fix_alpha_opaque(bits: *mut core::ffi::c_void, w: i32, h: i32) {
+    unsafe {
+        let n = (w as usize) * (h as usize) * 4;
+        let base = bits as *mut u8;
+        for i in (3..n).step_by(4) {
+            *base.add(i) = 255;
+        }
+    }
 }
+
+/// `TINYHANDS_PROFILE=1` enables per-frame stage logging.
+fn profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TINYHANDS_PROFILE")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+static CAP_FRAME_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CAP_BG_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CAP_PRESENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One arm strip, inverse-mapped into the DIB: for every screen pixel
 /// inside the pose-transformed destination box, the pose is inverted

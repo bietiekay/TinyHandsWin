@@ -337,6 +337,7 @@ fn handflow_test(out: &str, asset: &str, no_shadow: bool) {
     use tinyhands_win::gdiplus;
     use tinyhands_win::ink::Ink;
     use tinyhands_win::measure;
+    use tinyhands_win::rcache::RenderCache;
     use tinyhands_win::render::{self, FrameState};
     use tinyhands_win::styles;
     use tinyhands_win::types::Pt;
@@ -348,6 +349,8 @@ fn handflow_test(out: &str, asset: &str, no_shadow: bool) {
             std::process::exit(1);
         }
     };
+    // Declared after `_gdip`: the cache's GDI+ handles drop while GDI+ is up.
+    let mut cache = RenderCache::new();
 
     let path = std::path::Path::new(asset);
     let img = match gdiplus::HandImage::load(path) {
@@ -445,7 +448,7 @@ fn handflow_test(out: &str, asset: &str, no_shadow: bool) {
             std::process::exit(1);
         }
     };
-    render::draw_frame(g_a, &frame_a);
+    render::draw_frame(g_a, &frame_a, &mut cache);
     let _ = gdiplus::finish_graphics(g_a, fb_a.dc());
     println!("A: draw_frame(poseA) -> {} opaque px", count_opaque(&fb_a));
 
@@ -475,7 +478,7 @@ fn handflow_test(out: &str, asset: &str, no_shadow: bool) {
             std::process::exit(1);
         }
     };
-    render::draw_frame(g_b, &frame_b);
+    render::draw_frame(g_b, &frame_b, &mut cache);
     let _ = gdiplus::finish_graphics(g_b, fb_b.dc());
     println!("B: draw_frame(poseB) -> {} opaque px", count_opaque(&fb_b));
 

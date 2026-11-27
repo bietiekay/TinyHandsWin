@@ -1,6 +1,6 @@
 # TinyHandsWin
 
-**Version 0.6.0** — the version comes from `version` in
+**Version 0.7.0** — the version comes from `version` in
 [`Cargo.toml`](Cargo.toml) (single source of truth) and is surfaced
 by the app via `CARGO_PKG_VERSION`: the About box in the settings,
 the tray tooltip and the start log line.
@@ -70,16 +70,12 @@ path (up to 8 levels — dev trees) and then `<cwd>\assets`.
 ### Distribution
 
 Ready-made zips live in the repo root (latest:
-`TinyHandsWin-0.5.1-win64.zip`, ≈ 62 MB) with `TinyHandsWin.exe`,
-`assets/` (all 36 built-in hand PNGs, menubar icons, 6 tap sounds),
-`LICENSE` and `README.md`. Content: unzip and start
-`TinyHandsWin.exe` — `assets/` sits directly next to the EXE and the
-app finds it via the EXE path without further setup. For v0.6.0,
-build from source (`cargo build --release`) and ship
-`target\release\tinyhands-win.exe` with `assets/` (now 37 hand PNGs:
-the 36 built-ins + the discovered demo asset `hand_cat.png`),
-`LICENSE` and `README.md` — the v0.6.0 distribution zip is produced
-at release time.
+`TinyHandsWin-0.7.0-win64.zip`) with `TinyHandsWin.exe`,
+`assets/` (37 hand PNGs: the 36 built-ins + the discovered demo asset
+`hand_cat.png`, menubar icons, 6 tap sounds), `LICENSE` and `README.md`.
+Content: unzip and start `TinyHandsWin.exe` — `assets/` sits directly
+next to the EXE and the app finds it via the EXE path without further
+setup. The v0.7.0 distribution zip is produced at release time.
 
 ## Usage
 

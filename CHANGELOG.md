@@ -3,6 +3,57 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.7.0
+
+### Performance
+
+- **Cached render pipeline** (both render modes; pixel output verified
+  unchanged against the v0.6.0 baseline — the 37-panel render test
+  produces a byte-identical PNG, and a shadow-on hand-frame A/B dump
+  is byte-identical to the v0.6.0 build):
+  - **Shared render cache** (`src/rcache.rs`, used by the GDI+ overlay
+    and the render test): finished ink strokes are cached as GDI+ path
+    pairs (main + shadow) keyed by a process-unique stroke id plus
+    geometry, the shadow pen is created once, and the five laser
+    brushes are created once — per-frame path construction is
+    eliminated for every stroke that has already ended.
+  - **Persistent GDI+ graphics per DC**
+    (`gdiplus::PersistentGraphics` + `flush_graphics`): the overlay and
+    capture renderers reuse one `GpGraphics` bound to their DC across
+    frames instead of creating and destroying it on every frame; a
+    per-frame flush keeps the DC up to date.
+  - **Capture-mode idle skip** (`src/capture.rs`): the composite is
+    re-rendered only when a `FrameSig` changes (pose, laser, ink
+    color/width, active stroke points, per-stroke id/alpha/fade state,
+    shadow toggle, pointer-hidden flag, background-refresh timestamp);
+    idle frames reuse the cached background `ID2D1Bitmap1`. Background
+    refresh (0.2 s cadence, hide → poll → show) remains, as inherent to
+    the mode.
+  - **Stroke identity**: strokes are now keyed by a unique id
+    (`Stroke.id`, assigned in `Ink::end`) instead of the raw points
+    pointer, which the allocator can reuse and which would silently
+    collide in deterministic test runs.
+  - Measured on this machine: the 37-panel render test (GDI+
+    pipeline) drops from 3318 ms to roughly 1.7–2.4 s (≈ 1.5–2×);
+    the capture-test harness drops from about 10 s to about 6.5 s,
+    and its phase-sensitive background-update step (pre-existing
+    flake) now passes reliably.
+- **Per-frame alpha pass removed from capture mode**: the 32-bit alpha
+  correction of the captured background now runs once per background
+  refresh on the clean DIB (the `BitBlt` copy carries the corrected
+  alpha), instead of on every frame.
+
+### Fixed
+
+- **Frame-dump BMP header** (the diagnostic hook
+  `%TEMP%\tinyhands-frame.req` → `%TEMP%\tinyhands-frame.bmp`, and the
+  `capture_probe` hand-flow dump): `save_bmp` wrote an 8-byte
+  file-size field (`usize` instead of `u32`) and 4-byte reserved
+  fields (the standard is 2 bytes each), so the header was 62 bytes
+  while the pixel-data offset claimed 54 — GDI+ rejected every dump
+  (status 0x03). The header is now the standard 54 bytes and dumps
+  load again.
+
 ## v0.6.0
 
 ### New

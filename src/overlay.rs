@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::gdiplus::{self, Framebuffer};
+use crate::gdiplus::{self, Framebuffer, PersistentGraphics};
 use crate::log;
 use crate::types::Rect;
 
@@ -104,10 +104,14 @@ fn ensure_class() -> io::Result<()> {
 /// The `gdiplus::Framebuffer` (32bpp top-down DIB + private DC) is the
 /// single source of pixels; presentation copies it to the layered
 /// window with per-pixel alpha. One GDI+ `GpGraphics` may live per
-/// frame buffer at a time; `render_frame` creates and finishes it per
-/// call.
+/// frame buffer at a time; `render_frame` reuses the persistent
+/// graphics object (created once, flushed per frame — no per-frame
+/// create/delete churn). `persistent` is declared BEFORE `fb` so its
+/// `GdipDeleteGraphics` runs while the frame buffer's DC is still
+/// alive.
 pub struct Overlay {
     hwnd: HWND,
+    persistent: PersistentGraphics,
     fb: Framebuffer,
     frame: Rect,
 }
@@ -141,7 +145,8 @@ impl Overlay {
             io::Error::new(io::ErrorKind::Other, format!("CreateWindowExW failed: {e}"))
         })?;
         let fb = Framebuffer::new(screen.w, screen.h)?;
-        Ok(Overlay { hwnd, fb, frame: screen })
+        let persistent = PersistentGraphics::new(fb.dc());
+        Ok(Overlay { hwnd, persistent, fb, frame: screen })
     }
 
     /// The window handle.
@@ -158,7 +163,11 @@ impl Overlay {
     /// frame buffer, builds a new one, repositions the window with
     /// `MoveWindow`).
     pub fn resize(&mut self, screen: Rect) -> io::Result<()> {
-        self.fb = Framebuffer::new(screen.w, screen.h)?;
+        // The fresh frame buffer gets its own DC; rebind the persistent
+        // graphics BEFORE the old frame buffer (and its DC) is dropped.
+        let fresh = Framebuffer::new(screen.w, screen.h)?;
+        self.persistent = PersistentGraphics::new(fresh.dc());
+        self.fb = fresh;
         unsafe {
             MoveWindow(self.hwnd, screen.x, screen.y, screen.w, screen.h, true)
         }
@@ -174,11 +183,11 @@ impl Overlay {
     /// present via `UpdateLayeredWindow`. `draw` receives the graphics
     /// in device space: pixel (0,0) = top-left of the covered screen
     /// rect.
-    pub fn render_frame(&mut self, draw: impl Fn(*mut GpGraphics)) -> io::Result<()> {
+    pub fn render_frame(&mut self, mut draw: impl FnMut(*mut GpGraphics)) -> io::Result<()> {
         self.fb.clear();
-        let g = self.fb.graphics()?;
+        let g = self.persistent.graphics()?;
         draw(g);
-        gdiplus::finish_graphics(g, self.fb.dc())?;
+        gdiplus::flush_graphics(g)?;
         // Present with per-pixel alpha: the destination point is in
         // SCREEN coordinates (it positions the window). The source DC is
         // the frame buffer's OWN DC, which already holds the DIB.

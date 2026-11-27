@@ -254,7 +254,7 @@ impl Framebuffer {
     /// DIB's transparency to opaque (alpha 255) in the PNG.
     pub fn save_png(&self, path: &Path) -> std::io::Result<()> {
         let wide = wide_path(path)?;
-        let bmp = bitmap_from_scan0(self.w, self.h, self.w * 4, self.bits)?;
+        let bmp = scan0_bitmap(self.w, self.h, self.w * 4, self.bits)?;
         let encoder = png_encoder()?;
         check_status(unsafe {
             GdipSaveImageToFile(
@@ -280,9 +280,9 @@ impl Framebuffer {
         // filesize, reserved x2, pixel-data offset) + 40-byte
         // BITMAPINFOHEADER.
         out.extend_from_slice(b"BM");
-        out.extend_from_slice(&(54 + img_size).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+        out.extend_from_slice(&((54 + img_size) as u32).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
+        out.extend_from_slice(&0u16.to_le_bytes()); // reserved2
         out.extend_from_slice(&54u32.to_le_bytes()); // pixel data offset
         out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
         out.extend_from_slice(&self.w.to_le_bytes());
@@ -316,7 +316,7 @@ const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
 /// buffer (row 0 at the top, `stride` bytes per row). Disposing the
 /// bitmap does NOT free the buffer (GDI+ only releases its wrapper
 /// object).
-fn bitmap_from_scan0(
+pub(crate) fn scan0_bitmap(
     w: i32,
     h: i32,
     stride: i32,
@@ -799,6 +799,57 @@ pub fn finish_graphics(g: *mut GpGraphics, _dc: HDC) -> std::io::Result<()> {
     let r3 = unsafe { GdipDeleteGraphics(g) };
     check_status(r1)?;
     check_status(r3)
+}
+
+/// Flush a persistent graphics object (created by
+/// [`PersistentGraphics`]) — the drawing is committed to the bound DC
+/// but the graphics stays alive for the next frame.
+pub fn flush_graphics(g: *mut GpGraphics) -> std::io::Result<()> {
+    check_status(unsafe { GdipFlush(g, FlushIntentionFlush) })
+}
+
+/// A `*mut GpGraphics` bound to a fixed DC, created once and reused
+/// for every frame — the per-frame pattern (create → draw → flush →
+/// delete) costs a GDI+ object allocation on every frame, while a
+/// graphics object is designed to live as long as its DC.
+///
+/// Only ONE such graphics per DC may exist at a time (the same
+/// invariant as [`Framebuffer::graphics`]). Drop deletes the
+/// graphics (and flushes it) while the DC is still alive — declare
+/// the field BEFORE the frame buffer / DC it is bound to.
+pub struct PersistentGraphics {
+    g: Option<*mut GpGraphics>,
+    dc: HDC,
+}
+
+impl PersistentGraphics {
+    /// Bind to `dc` without creating the graphics yet (it is created
+    /// lazily on the first [`Self::graphics`] call).
+    pub fn new(dc: HDC) -> Self {
+        PersistentGraphics { g: None, dc }
+    }
+
+    /// The persistent graphics handle (created on first use).
+    pub fn graphics(&mut self) -> std::io::Result<*mut GpGraphics> {
+        if let Some(g) = self.g {
+            return Ok(g);
+        }
+        let mut g: *mut GpGraphics = ptr::null_mut();
+        check_status(unsafe { GdipCreateFromHDC(self.dc, ptr::addr_of_mut!(g)) })?;
+        self.g = Some(g);
+        Ok(g)
+    }
+}
+
+impl Drop for PersistentGraphics {
+    fn drop(&mut self) {
+        if let Some(g) = self.g {
+            unsafe {
+                let _ = GdipFlush(g, FlushIntentionFlush);
+                let _ = GdipDeleteGraphics(g);
+            }
+        }
+    }
 }
 
 /// Delete a `GpGraphics` created by other means.

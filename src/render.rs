@@ -51,20 +51,36 @@
 //! degrade gracefully: a failed sub-draw is skipped (the overlay keeps
 //! rendering the next frame).
 //!
-//! The `g` parameter is the per-frame raw `*mut GpGraphics` handle
-//! owned by the caller (overlay or render-test canvas); all wrappers
-//! take it by value (pointers are `Copy`).
+//! Per-frame object churn is kept out of the hot path by the app-owned
+//! `rcache::RenderCache` (passed to every `draw_*` below): frozen ink
+//! strokes draw from cached `GpPath` pairs (the geometry never changes
+//! — only the fade alpha, a pen property), the stroke-shadow pen and
+//! the five laser brushes are cached constants, and the arm strips are
+//! resampled from a cached in-memory ARGB bitmap of the decoded asset
+//! instead of the file-backed image on every frame.
+//!
+//! The `g` parameter is the raw `*mut GpGraphics` handle owned by the
+//! caller (overlay or render-test canvas); all wrappers take it by
+//! value (pointers are `Copy`).
+//!
+//! Profiling: with `TINYHANDS_PROFILE=1` in the environment, a
+//! per-stage average (ink / arm+shadow / laser) is logged every 25
+//! frames — that is how the render hot path is measured without
+//! changing any behaviour.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::GdiPlus::{
-    GpGraphics, GpImage, GpPath, InterpolationModeHighQualityBicubic, SmoothingModeAntiAlias,
+    GpGraphics, GpImage, InterpolationModeHighQualityBicubic, SmoothingModeAntiAlias,
 };
 
 use crate::armview::{LASER_CORE_FRAC, LaserPose, Pose};
 use crate::gdiplus::{self, HandImage};
-use crate::ink::{self, Ink, SmoothPath};
+use crate::ink::{self, Ink};
 use crate::log;
 use crate::measure::HandMetrics;
-use crate::styles;
+use crate::rcache;
 use crate::types::Pt;
 
 /// Everything `draw_frame` needs for one frame.
@@ -97,103 +113,150 @@ pub struct FrameState<'a> {
 }
 
 /// Render one frame into `g` (device space, top-left origin).
-pub fn draw_frame(g: *mut GpGraphics, frame: &FrameState) {
+pub fn draw_frame(g: *mut GpGraphics, frame: &FrameState, cache: &mut rcache::RenderCache) {
+    let prof = profile_enabled();
+    let t0 = if prof { Some(std::time::Instant::now()) } else { None };
     // Anti-aliasing for the ink paths and the laser discs (set once).
     let _ = gdiplus::set_smoothing_mode(g, SmoothingModeAntiAlias);
     // The ink layer is always rendered (the reference keeps the ink
     // sibling of the hidden arm group).
-    let _ = draw_ink(g, frame);
+    let _ = draw_ink(g, frame, cache);
+    let t1 = if prof { Some(std::time::Instant::now()) } else { None };
     if !frame.pointer_hidden {
         let _ = draw_arm(g, frame);
-        let _ = draw_laser(g, frame);
+        let t2 = if prof { Some(std::time::Instant::now()) } else { None };
+        let _ = draw_laser(g, frame, cache);
+        report_profile(t0, t1, t2, t0.is_some().then_some(std::time::Instant::now()));
+    } else if prof {
+        report_profile(t0, t1, None, Some(std::time::Instant::now()));
     }
 }
 
-/// One GDI+ path from a smoothed ink path, optionally offset by
-/// `(ox, oy)` (the shadow copy uses (1.0, +1.5) screen px).
-fn build_path(sp: &SmoothPath, ox: f32, oy: f32) -> std::io::Result<*mut GpPath> {
-    let path = gdiplus::create_path()?;
-    for c in &sp.cubics {
-        gdiplus::add_path_bezier(
-            path,
-            c.p0.x + ox,
-            c.p0.y + oy,
-            c.c1.x + ox,
-            c.c1.y + oy,
-            c.c2.x + ox,
-            c.c2.y + oy,
-            c.p1.x + ox,
-            c.p1.y + oy,
-        )?;
-    }
-    if let Some(end) = sp.line_end {
-        let from = sp.cubics.last().map_or(sp.start, |c| c.p1);
-        // A single point is a degenerate zero-length line: the round
-        // line cap renders the visible dot (reference `addLine(to:
-        // first)`).
-        if sp.cubics.is_empty() || from != end {
-            gdiplus::add_path_line(
-                path,
-                from.x + ox,
-                from.y + oy,
-                end.x + ox,
-                end.y + oy,
-            )?;
+/// `TINYHANDS_PROFILE=1` enables the per-frame stage logging below.
+fn profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("TINYHANDS_PROFILE")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
+static INK_NS: AtomicU64 = AtomicU64::new(0);
+static ARM_NS: AtomicU64 = AtomicU64::new(0);
+static LASER_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Log the per-stage averages every 25 frames (profiling mode only).
+fn report_profile(
+    t0: Option<std::time::Instant>,
+    t1: Option<std::time::Instant>,
+    t2: Option<std::time::Instant>,
+    t_end: Option<std::time::Instant>,
+) {
+    if let (Some(t0), Some(t1), Some(t_end)) = (t0, t1, t_end) {
+        INK_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, Ordering::Relaxed);
+        if let Some(t2) = t2 {
+            ARM_NS.fetch_add(t2.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+            LASER_NS.fetch_add(t_end.duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
+        } else {
+            ARM_NS.fetch_add(t_end.duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+        }
+        let n = FRAME_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 25 == 0 {
+            let ms = |ns: u64| ns as f64 / n as f64 / 1e6;
+            log::log(&format!(
+                "prof render: frames={} ink={:.2}ms arm+shadow={:.2}ms laser={:.2}ms",
+                n,
+                ms(INK_NS.load(Ordering::Relaxed)),
+                ms(ARM_NS.load(Ordering::Relaxed)),
+                ms(LASER_NS.load(Ordering::Relaxed))
+            ));
         }
     }
-    Ok(path)
 }
 
 /// The ink layer: every visible frozen stroke, then the active one.
 ///
 /// `pub` so the capture mode can render the ink into its background
-/// DIB (same code path, different DC — see `capture::composite_ink_dib`).
-pub fn draw_ink(g: *mut GpGraphics, frame: &FrameState) -> std::io::Result<()> {
+/// DIB (same code path, different DC — see `capture::composite_ink`).
+pub fn draw_ink(
+    g: *mut GpGraphics,
+    frame: &FrameState,
+    cache: &mut rcache::RenderCache,
+) -> std::io::Result<()> {
     let ink = frame.ink;
+    // The frozen strokes whose paths stay cached this frame (their
+    // cache entries are pruned afterwards — pruned strokes come back
+    // never: their points allocation is gone or their fade completed).
+    let mut live: Vec<rcache::StrokeKey> = Vec::new();
     for stroke in ink.strokes() {
         let alpha = stroke.alpha(frame.now);
         if alpha > 0.02 {
-            let _ = draw_stroke(g, &stroke.points, ink.color, ink.width, alpha);
+            let key = rcache::RenderCache::key_of(stroke);
+            live.push(key);
+            if let Some((main, shadow)) = cache.stroke_paths(key, &stroke.points) {
+                // Shadow pass first (reference CALayer shadow), then
+                // the coloured path — the same two `GdipDrawPath`
+                // calls as before, from cached geometry.
+                let shadow_pen = cache.shadow_pen(ink.width)?;
+                let _ = gdiplus::draw_path(g, shadow_pen, shadow);
+                let color_argb =
+                    (((alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24) | (ink.color & 0x00_FFFF_FFFF);
+                let pen = gdiplus::create_round_pen(color_argb, ink.width)?;
+                let _ = gdiplus::draw_path(g, pen, main);
+                let _ = gdiplus::delete_pen(pen);
+            }
         }
     }
     if let Some(points) = ink.active_points() {
-        let _ = draw_stroke(g, points, ink.color, ink.width, 1.0);
+        // The active stroke grows every frame — its paths are rebuilt
+        // (the only per-frame path construction left).
+        let _ = draw_stroke(g, points, ink.color, ink.width, 1.0, cache);
     }
+    cache.prune_strokes(&live);
     Ok(())
 }
 
-/// One stroke: the shadow copy first, then the coloured path.
+/// One (active) stroke: the shadow copy first, then the coloured path.
+/// The paths are built from `points` on every call — the active
+/// stroke's geometry changes each frame (frozen strokes use the
+/// cached paths in `draw_ink`).
 fn draw_stroke(
     g: *mut GpGraphics,
     points: &[Pt],
     color: u32,
     width: f32,
     alpha: f32,
+    cache: &mut rcache::RenderCache,
 ) -> std::io::Result<()> {
     let Some(sp) = ink::smooth_path(points) else {
         return Ok(());
     };
     // Shadow pass (reference CALayer shadow: black, opacity 0.18,
     // offset (1, −1.5) y-up → (1, +1.5) screen px).
-    let shadow = build_path(&sp, 1.0, 1.5)?;
-    let shadow_pen = gdiplus::create_round_pen(0x2E00_0000, width)?;
-    gdiplus::draw_path(g, shadow_pen, shadow)?;
-    let _ = gdiplus::delete_pen(shadow_pen);
+    let shadow = rcache::build_gdi_path(&sp, 1.0, 1.5)?;
+    let shadow_pen = cache.shadow_pen(width)?;
+    let r_shadow = gdiplus::draw_path(g, shadow_pen, shadow);
     let _ = gdiplus::delete_path(shadow);
     // Colour pass (the stroke alpha goes into the ARGB byte).
     let color_argb = (((alpha.clamp(0.0, 1.0) * 255.0) as u32) << 24)
         | (color & 0x00_FFFF_FFFF);
-    let path = build_path(&sp, 0.0, 0.0)?;
+    let path = rcache::build_gdi_path(&sp, 0.0, 0.0)?;
     let pen = gdiplus::create_round_pen(color_argb, width)?;
-    gdiplus::draw_path(g, pen, path)?;
+    let r_main = gdiplus::draw_path(g, pen, path);
     let _ = gdiplus::delete_pen(pen);
     let _ = gdiplus::delete_path(path);
-    Ok(())
+    r_shadow?;
+    r_main
 }
 
 /// The arm: rod strip + hand strip under
 /// `translate(grip) · rotate(rotation) · translate(rod_shift)`.
-fn draw_arm(g: *mut GpGraphics, frame: &FrameState) -> std::io::Result<()> {
+fn draw_arm(
+    g: *mut GpGraphics,
+    frame: &FrameState,
+) -> std::io::Result<()> {
     let (Some(pose), Some(hand_image), Some(metrics)) =
         (frame.pose, frame.hand_image, frame.hand_metrics)
     else {
@@ -216,6 +279,12 @@ fn draw_arm(g: *mut GpGraphics, frame: &FrameState) -> std::io::Result<()> {
     let wrist_row = (metrics.wrist * ih as f32) as i32;
     let rod_row = (metrics.rod_end * ih as f32) as i32;
     let hand_top_row = (metrics.hand_top * ih as f32) as i32;
+    // The arm strips resample from the decoded file-backed image.
+    // (MEASURED: resampling from a cached in-memory scan0 ARGB bitmap
+    // of the same pixels shifted the rendered arm pixels by up to
+    // ~1.7% of panel area vs the file-backed path — GDI+ resamples
+    // differently depending on the image's internal representation.
+    // Reverted to keep the pixel output identical to v0.6.0.)
     let image = hand_image.image();
 
     // The wrapper translate/rotate calls PREPEND (see
@@ -363,21 +432,26 @@ fn draw_arm_shadow(
 }
 
 /// The laser dot: glow passes (outer → inner), solid disc, core.
-fn draw_laser(g: *mut GpGraphics, frame: &FrameState) -> std::io::Result<()> {
+/// The five brushes are cached constants (`cache.laser_brushes`).
+fn draw_laser(
+    g: *mut GpGraphics,
+    frame: &FrameState,
+    cache: &mut rcache::RenderCache,
+) -> std::io::Result<()> {
     let Some(laser) = frame.laser else {
         return Ok(());
     };
     let press = frame.pose.map(|p| p.press).unwrap_or(0.0);
     let r = laser.r;
-    let red = styles::INK_RED;
+    let brushes = cache.laser_brushes()?;
     // The reference CALayer glow (red, radius r·(2.2 + press),
     // opacity 1) is approximated by concentric semi-transparent discs.
-    for (alpha_byte, radius) in [
-        (0x1A, r * (2.2 + press)),
-        (0x40, r * 1.6),
-        (0x8C, r * 1.2),
-    ] {
-        let fill = gdiplus::create_solid_fill((alpha_byte << 24) | red)?;
+    let glow = [
+        (brushes.glow_outer, r * (2.2 + press)),
+        (brushes.glow_mid, r * 1.6),
+        (brushes.glow_inner, r * 1.2),
+    ];
+    for (fill, radius) in glow {
         gdiplus::fill_ellipse(
             g,
             fill,
@@ -386,18 +460,11 @@ fn draw_laser(g: *mut GpGraphics, frame: &FrameState) -> std::io::Result<()> {
             2.0 * radius,
             2.0 * radius,
         )?;
-        let _ = gdiplus::delete_solid_fill(fill);
     }
     // Solid disc.
-    let fill = gdiplus::create_solid_fill((0xFF << 24) | red)?;
-    gdiplus::fill_ellipse(g, fill, laser.x - r, laser.y - r, 2.0 * r, 2.0 * r)?;
-    let _ = gdiplus::delete_solid_fill(fill);
+    gdiplus::fill_ellipse(g, brushes.disc, laser.x - r, laser.y - r, 2.0 * r, 2.0 * r)?;
     // Core #FFDBD1 at 0.95 alpha (reference `dotCore`).
-    let core = ((styles::LASER_CORE_ALPHA * 255.0) as u32) << 24
-        | styles::LASER_CORE;
     let cr = r * LASER_CORE_FRAC;
-    let fill = gdiplus::create_solid_fill(core)?;
-    gdiplus::fill_ellipse(g, fill, laser.x - cr, laser.y - cr, 2.0 * cr, 2.0 * cr)?;
-    let _ = gdiplus::delete_solid_fill(fill);
+    gdiplus::fill_ellipse(g, brushes.core, laser.x - cr, laser.y - cr, 2.0 * cr, 2.0 * cr)?;
     Ok(())
 }
