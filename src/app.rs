@@ -641,22 +641,21 @@ impl App {
         // 3. Cursor management (hide the system cursor while the
         //    pointer owns the input; show it for real click /
         //    passthrough — unless `interact_keeps_hand` keeps the hand
-        //    visible instead, reference `interactKeepsHand`: "The hand
-        //    stays, in menus too.").
+        //    as the pointer instead, reference `interactKeepsHand`).
         let real_cursor = real_click && !self.prefs.interact_keeps_hand;
         let want_hidden = !real_cursor && !over_passthrough && self.now_guard_clear(now);
         self.manage_cursor(want_hidden);
-        self.pointer_hidden = real_cursor;
+        // v0.9.1: the hand/laser is always rendered and tracking while
+        // the pointer is active — it is no longer dropped for a real
+        // click, so only the system cursor toggles there (the hand
+        // stays visible and follows the cursor).
+        self.pointer_hidden = false;
 
-        // 4. Aim (hand or laser). While the interact key is held the
-        //    arm is dropped unless `interact_keeps_hand` keeps it — in
-        //    that case the pose keeps tracking the cursor.
+        // 4. Aim (hand or laser): always tracks the cursor while the
+        //    pointer is active, regardless of the interact key state.
         let screen = virtual_screen_rect();
         let size = styles::clamp_pointer_size(self.prefs.pointer_size);
-        if real_cursor {
-            self.last_pose = None;
-            self.last_laser = None;
-        } else if styles::by_id(&self.prefs.pointer_style).map(|s| s.laser).unwrap_or(false) {
+        if styles::by_id(&self.prefs.pointer_style).map(|s| s.laser).unwrap_or(false) {
             if let Some(l) = self.arm.aim_laser(cursor, screen.h as f32, size) {
                 self.last_laser = Some(l);
                 self.needs_render = true;

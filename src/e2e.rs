@@ -83,6 +83,16 @@
 //!     (**exactly 1** new down on the bg window) while an
 //!     interact-key-modified click is swallowed for the hand tap
 //!     (**0** new downs). The flag is reset afterwards.
+//! 15. **Getting-started wizard (v0.9.1)** — a standalone wizard
+//!     instance (Test mode creates no app wizard) is opened on the
+//!     virtual screen. Regression for the v0.9.0 layout defect (bottom
+//!     chrome below the visible client area, buttons unreachable): the
+//!     Back/Next/Done + counter rects must sit inside the window's
+//!     client rect in screen coordinates, and physical clicks at the
+//!     button centres must walk the pages (Next → 2, Next → 3, Back →
+//!     2) with Next hidden / Done visible on the last page; Done closes
+//!     the wizard (closed flag + window hidden). The app is deactivated
+//!     first, so the hooks do not swallow the clicks.
 //!
 //! Every step prints a labelled assertion result (reference style);
 //! the exit code is 0 when all expectations hold, 1 otherwise.
@@ -93,12 +103,12 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Once;
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, BI_RGB, BeginPaint, CreateCompatibleDC, CreateDIBSection,
+    BitBlt, BI_RGB, BeginPaint, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
     CreateSolidBrush, DeleteDC, DeleteObject, DIB_RGB_COLORS, EndPaint, FillRect,
     GetDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, SRCCOPY,
@@ -112,8 +122,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GET_WINDOW_CMD,
-    GetSystemMetrics, GetWindow, HWND_TOPMOST, RegisterClassW, SetTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumChildWindows,
+    GET_WINDOW_CMD, GetClientRect, GetSystemMetrics, GetWindow, GetWindowRect,
+    HWND_TOPMOST, IsWindowVisible, RegisterClassW, SendMessageW, SetTimer,
     SetWindowPos, ShowWindow,
     SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOMOVE, SWP_NOSIZE,
@@ -125,7 +136,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::{App, AppMode};
 use crate::hook;
 use crate::hotkeys;
-use crate::types::Pt;
+use crate::types::{Pt, Rect};
+use crate::wizard::Wizard;
 
 /// Catcher window class (registered once per process).
 const CATCHER_CLASS: &str = "TinyHandsWinE2eCatcher";
@@ -516,6 +528,75 @@ pub fn send_key(vk: VIRTUAL_KEY, down: bool) {
 /// "OK" / "FAIL" suffix for a step line.
 pub fn ok_label(ok: bool) -> &'static str {
     if ok { "OK" } else { "FAIL" }
+}
+
+// `WM_GETTEXT` / `WM_GETTEXTLENGTH` are not bound in this crate version
+// (documented winuser.h values, same pattern as settingsverify.rs).
+const WM_GETTEXT_MSG: u32 = 13;
+const WM_GETTEXTLEN_MSG: u32 = 14;
+
+/// All child controls of `hwnd` as (text, screen rect, visible) —
+/// for the wizard layout/click-path verification (step 15).
+fn wizard_child_rows(hwnd: HWND) -> Vec<(String, RECT, bool)> {
+    let rows: std::sync::Mutex<Vec<(String, RECT, bool)>> = std::sync::Mutex::new(Vec::new());
+    // SAFETY: callback only stores into the mutex Vec (no re-lock inside).
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        let out = l.0 as *const std::sync::Mutex<Vec<(String, RECT, bool)>>;
+        let len = unsafe { SendMessageW(h, WM_GETTEXTLEN_MSG, None, None) }.0 as i32;
+        let mut text = String::new();
+        if len > 0 {
+            let mut tb = vec![0u16; len as usize + 1];
+            unsafe {
+                let _ = SendMessageW(
+                    h,
+                    WM_GETTEXT_MSG,
+                    Some(WPARAM(tb.len())),
+                    Some(LPARAM(tb.as_mut_ptr() as isize)),
+                );
+            }
+            text = String::from_utf16_lossy(&tb[..(len as usize).min(tb.len())]);
+        }
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(h, std::ptr::addr_of_mut!(r)) };
+        let vis = unsafe { IsWindowVisible(h) } == BOOL(1);
+        if let Ok(mut v) = unsafe { &*out }.lock() {
+            v.push((text, r, vis));
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumChildWindows(Some(hwnd), Some(cb), LPARAM(&rows as *const _ as isize));
+    }
+    rows.into_inner().expect("poisoned")
+}
+
+/// The client rect of `hwnd` in screen coordinates (None on failure).
+fn client_rect_in_screen(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let mut r = RECT::default();
+    if unsafe { GetClientRect(hwnd, std::ptr::addr_of_mut!(r)) }.is_err() {
+        return None;
+    }
+    let mut p = POINT::default();
+    if unsafe { ClientToScreen(hwnd, std::ptr::addr_of_mut!(p)) } != BOOL(1) {
+        return None;
+    }
+    Some((p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top))
+}
+
+/// Centre-click a screen-coordinate rect with synthesized input
+/// (wizard buttons, step 15).
+fn click_center(r: RECT) {
+    send_mouse_move(((r.left + r.right) / 2) as f32, ((r.top + r.bottom) / 2) as f32);
+    send_mouse_down();
+    send_mouse_up();
+}
+
+/// The wizard's "Page N of M" counter text from a child-rows snapshot.
+fn counter_text(rows: &[(String, RECT, bool)]) -> String {
+    rows.iter()
+        .find(|(t, _, _)| t.starts_with("Page "))
+        .map(|(t, _, _)| t.clone())
+        .unwrap_or_default()
 }
 
 /// Run the E2E harness; returns the process exit code (0 = pass).
@@ -1065,6 +1146,118 @@ pub fn run() -> i32 {
             ok_label(ok14)
         );
         passed += ok14 as i32;
+
+        // ---- [15 getting-started wizard (v0.9.1)] ---------------------------
+        // v0.9.0 regression: the bottom chrome (counter + Back/Next/Done)
+        // was positioned with absolute coordinates that sat below the
+        // visible client area — the buttons were invisible and unclickable.
+        // Proven here: (a) the Back/Next/Done + counter rects sit inside
+        // the wizard's client rect (screen coords), (b) physical clicks
+        // at the button centres walk the pages (Next → 2, Next → 3,
+        // Back → 2), (c) Next is hidden and Done visible on the last page,
+        // and Done closes the wizard. The app is deactivated first, so
+        // the hook does not swallow the clicks (the overlay is destroyed
+        // on deactivation; it was fully click-through anyway).
+        app.deactivate();
+        app.pump(0.2);
+        let mut wizard_ok: Option<bool> = None;
+        match Wizard::create(Rect::new(vsx, vsy, vw, vh)) {
+            Ok(mut wiz) => {
+                wiz.open();
+                app.pump(0.3);
+                let wh = wiz.hwnd();
+                let rows = wizard_child_rows(wh);
+                let client = client_rect_in_screen(wh);
+                // (a) Geometry: every visible chrome control's rect is
+                // fully inside the client rect.
+                let mut geo = client.is_some();
+                if let Some((cx, cy, cx2, cy2)) = client {
+                    for (text, r, vis) in &rows {
+                        let chrome = *vis
+                            && (text == "Back"
+                                || text == "Next"
+                                || text == "Done"
+                                || text.starts_with("Page "));
+                        if chrome
+                            && !(r.left >= cx
+                                && r.top >= cy
+                                && r.right <= cx2
+                                && r.bottom <= cy2)
+                        {
+                            geo = false;
+                        }
+                    }
+                }
+                let rect_of = |rows: &[(String, RECT, bool)], t: &str| -> Option<RECT> {
+                    rows.iter().find(|(tx, _, _)| tx == t).map(|(_, r, _)| *r)
+                };
+                // Page 1: counter reads "Page 1 of 3", Next visible,
+                // Done hidden.
+                let p1 = counter_text(&rows) == "Page 1 of 3";
+                let next_vis1 = rows.iter().any(|(t, _, v)| t == "Next" && *v);
+                let done_vis1 = rows.iter().any(|(t, _, v)| t == "Done" && *v);
+                // (b) Click path: Next → page 2.
+                if let Some(r) = rect_of(&rows, "Next") {
+                    click_center(r);
+                }
+                app.pump(0.3);
+                let rows2 = wizard_child_rows(wh);
+                let p2 = counter_text(&rows2) == "Page 2 of 3";
+                // Next → page 3.
+                if let Some(r) = rect_of(&rows2, "Next") {
+                    click_center(r);
+                }
+                app.pump(0.3);
+                let rows3 = wizard_child_rows(wh);
+                let p3 = counter_text(&rows3) == "Page 3 of 3";
+                let next_vis3 = rows3.iter().any(|(t, _, v)| t == "Next" && *v);
+                let done_vis3 = rows3.iter().any(|(t, _, v)| t == "Done" && *v);
+                // Back → page 2 (Back's click path).
+                if let Some(r) = rect_of(&rows3, "Back") {
+                    click_center(r);
+                }
+                app.pump(0.3);
+                let rows4 = wizard_child_rows(wh);
+                let p2_back = counter_text(&rows4) == "Page 2 of 3";
+                // Next → page 3, then Done → wizard closes.
+                if let Some(r) = rect_of(&rows4, "Next") {
+                    click_center(r);
+                }
+                app.pump(0.3);
+                let rows5 = wizard_child_rows(wh);
+                if let Some(r) = rect_of(&rows5, "Done") {
+                    click_center(r);
+                }
+                app.pump(0.5);
+                // (c) Closed flag drained and the window is hidden.
+                let closed = wiz.poll_closed();
+                let hidden = unsafe { IsWindowVisible(wh) } == BOOL(0);
+                let ok15 = geo && p1 && next_vis1 && !done_vis1
+                    && p2 && p3 && !next_vis3 && done_vis3
+                    && p2_back && closed && hidden;
+                wizard_ok = Some(ok15);
+                println!(
+                    "[15 wizard] geo={} p1={} next1={} done1_absent={} p2={} p3={} next3_absent={} done3={} back2={} done_closed={} hidden={} {}",
+                    geo,
+                    p1,
+                    next_vis1,
+                    !done_vis1,
+                    p2,
+                    p3,
+                    !next_vis3,
+                    done_vis3,
+                    p2_back,
+                    closed,
+                    hidden,
+                    ok_label(ok15)
+                );
+                // wiz drops here: DestroyWindow + static registry cleared.
+            }
+            Err(e) => {
+                println!("[15 wizard] create failed: {e} {}", ok_label(false));
+            }
+        }
+        passed += wizard_ok.unwrap_or(false) as i32;
     }))
     .is_err();
 
@@ -1089,8 +1282,8 @@ pub fn run() -> i32 {
     }
     send_mouse_move(center.x, center.y);
 
-    println!("e2e: {passed}/14 pass");
-    if passed == 14 {
+    println!("e2e: {passed}/15 pass");
+    if passed == 15 {
         0
     } else {
         1

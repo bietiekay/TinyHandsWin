@@ -1,6 +1,6 @@
 # TinyHandsWin
 
-**Version 0.9.0** — the version comes from `version` in
+**Version 0.9.1** — the version comes from `version` in
 [`Cargo.toml`](Cargo.toml) (single source of truth) and is surfaced
 by the app via `CARGO_PKG_VERSION`: the About box in the settings,
 the tray tooltip and the start log line.
@@ -71,12 +71,12 @@ path (up to 8 levels — dev trees) and then `<cwd>\assets`.
 ### Distribution
 
 Ready-made zips live in the repo root (latest:
-`TinyHandsWin-0.9.0-win64.zip`) with `TinyHandsWin.exe`,
+`TinyHandsWin-0.9.1-win64.zip`) with `TinyHandsWin.exe`,
 `assets/` (37 hand PNGs: the 36 built-ins + the discovered demo asset
 `hand_cat.png`, menubar icons, 6 tap sounds), `LICENSE` and `README.md`.
 Content: unzip and start `TinyHandsWin.exe` — `assets/` sits directly
 next to the EXE and the app finds it via the EXE path without further
-setup. The v0.9.0 distribution zip is produced at release time.
+setup. The v0.9.1 distribution zip is produced at release time.
 
 ## Usage
 
@@ -84,7 +84,7 @@ setup. The v0.9.0 distribution zip is produced at release time.
 |---|---|
 | Click (anywhere) | Tiny-Tap — the hand taps, nothing underneath gets clicked |
 | **Shift** + hold + drag | Draw (draw key selectable in settings; without the key = default behaviour only) |
-| **Alt** + click | Real click (modifier passthrough, the hand hides) |
+| **Alt** + click | Real click (modifier passthrough; system cursor appears, the hand stays visible) |
 | **⌃⌥H** → **Ctrl+Alt+H** | Pointer on/off |
 | **⌃⌥X** → **Ctrl+Alt+X** | Clear the drawing |
 | **Esc** | Clear everything + pointer off |

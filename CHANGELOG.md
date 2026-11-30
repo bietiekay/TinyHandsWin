@@ -3,6 +3,49 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.9.1
+
+### Fixed
+
+- **The hand is now always rendered and tracked while the pointer is
+  active** (v0.9.0 regression): the tick used to drop `last_pose` /
+  `last_laser` and set the pointer hidden whenever the system cursor
+  was shown — i.e. while the interact key was held (default mode) or
+  while the key was *not* held (interact-taps mode). During that time
+  neither the hand nor the laser was updated or rendered. The two
+  concerns are now decoupled: while the pointer is active the hand is
+  always aimed and rendered, and the system cursor is only shown for
+  real-click passthrough (`real_click && !interact_keeps_hand`). With
+  "While holding, keep the hand" on, the system cursor stays hidden
+  during real clicks as before (the hand is the pointer).
+- **The getting-started wizard is actually usable now** (v0.9.0
+  defect): three root causes. (a) The Back/Next/Done buttons were laid
+  out with absolute coordinates at y=420 in a 560×460
+  `WS_OVERLAPPEDWINDOW` — the visible client area is only about 421 px
+  tall, so the buttons sat below it, invisible and unreachable. The
+  bottom chrome (counter + buttons) is now positioned relative to
+  `GetClientRect`, and the window is fixed-size (`WS_CAPTION |
+  WS_SYSMENU`, no resize/maximize) because the child controls use
+  absolute positions. (b) The WndProc read the `WM_COMMAND` control id
+  from the low word of `lParam` (the control's HWND) instead of the low
+  word of `wParam` — no click could ever navigate the pages.
+  Navigation now works (Back, Next, Done). (c) `Done` was visible on
+  every page although the docs claimed it was hidden until the last
+  page: `apply_page` now hides `Next` on the last page and shows `Done`
+  only there. The page-2 text was updated to the post-fix behaviour
+  (the hand stays visible during real-click passthrough, the system
+  cursor appears) and mentions the Hotkeys-tab "Invert" option.
+
+### Testing
+
+- New E2E step 15 verifies the wizard live (Test mode creates its own
+  instance; the app wizard is Normal-mode only): the Back/Next/Done and
+  counter rects must sit fully inside the window's client rect in
+  screen coordinates, and physical clicks at the button centres must
+  walk the pages (Next → 2, Next → 3, Back → 2), with Next hidden and
+  Done visible on the last page, and Done closing the window. The gate
+  is now 15/15.
+
 ## v0.9.0
 
 ### New
