@@ -630,10 +630,20 @@ impl App {
 
         // 2. Interact key (real click) state. In "interact taps" mode
         //    (v0.9) the role is inverted: no key held = real click
-        //    passthrough, key held = hand tap.
+        //    passthrough, key held = hand tap. v0.9.3: a draw-key-held
+        //    press is also no longer a real click — the hook swallows it
+        //    and the hand must draw ink instead (matches the hook's
+        //    taps-mode swallow decision). With "tap + passthrough" on,
+        //    the passthrough click additionally runs the tap branch
+        //    below, so the hand taps (animation + sound) while the
+        //    click still reaches the OS (the hook does not swallow it).
         self.interact = self.interact_key_down();
         let real_click = if self.prefs.interact_taps {
-            !self.interact
+            if self.prefs.interact_taps_passthrough {
+                false
+            } else {
+                !self.interact && !self.draw_key_down()
+            }
         } else {
             self.interact
         };
@@ -1022,7 +1032,12 @@ impl App {
         self.last_laser = None;
         self.present_err_logged = false;
 
-        self.toolbar = Some(Toolbar::create(&self.gdip, screen, &self.toolbar_state())?);
+        // Toolbar (v0.9.3: only when enabled in the settings; the
+        // default is on, so behaviour is unchanged unless the user
+        // disabled it).
+        if self.prefs.toolbar_enabled {
+            self.toolbar = Some(Toolbar::create(&self.gdip, screen, &self.toolbar_state())?);
+        }
 
         let now = self.started.elapsed().as_secs_f64();
         let hint_label = self.interact_label();
@@ -1141,6 +1156,52 @@ impl App {
         ));
     }
 
+    /// Toggle "tap + passthrough" (v0.9.3, only meaningful with
+    /// `interact_taps` on): in `interact_taps` mode the passthrough
+    /// click additionally triggers the hand tap (animation + sound) —
+    /// the click still reaches the OS. The decision lives in the tick
+    /// (read from prefs per tick), so no hook republishing is needed.
+    pub fn set_interact_taps_passthrough(&mut self, on: bool) {
+        self.prefs.interact_taps_passthrough = on;
+        let _ = self.prefs.save();
+        log::log(&format!(
+            "interact taps passthrough → {}",
+            if on { "on" } else { "off" }
+        ));
+    }
+
+    /// Toggle the toolbar (v0.9.3). Enabling creates + reveals the
+    /// toolbar panel live (same create/show/reveal sequence as
+    /// `activate()`); disabling drops it (the panels' `Drop` impls
+    /// destroy the windows). While the pointer is inactive only the
+    /// pref is saved — the next `activate()` creates the toolbar,
+    /// gated on `toolbar_enabled`.
+    pub fn set_toolbar_enabled(&mut self, on: bool) {
+        self.prefs.toolbar_enabled = on;
+        let _ = self.prefs.save();
+        if on {
+            if self.active && self.toolbar.is_none() {
+                let screen = virtual_screen_rect();
+                let state = self.toolbar_state();
+                match Toolbar::create(&self.gdip, screen, &state) {
+                    Ok(mut t) => {
+                        let now = self.started.elapsed().as_secs_f64();
+                        t.show();
+                        t.set_reveal_until(now, REVEAL_ON_ACTIVATE_SECS);
+                        self.toolbar = Some(t);
+                        log::log("toolbar created (settings toggle)");
+                    }
+                    Err(e) => log::log(&format!("toolbar create failed: {e}")),
+                }
+            }
+        } else if self.toolbar.is_some() {
+            self.toolbar = None;
+            log::log("toolbar disabled (settings toggle)");
+        }
+        self.sync_chrome();
+        self.needs_render = true;
+    }
+
     /// The draw-key VK code from prefs (0 when the draw key is "none",
     /// i.e. drawing disabled) — for the e2e harness to hold the key
     /// while dragging.
@@ -1256,8 +1317,11 @@ impl App {
         }
     }
 
-    /// Publish the interact key (VK_MENU/VK_LWIN/VK_CONTROL/0) and the
-    /// "interact taps" mode flag to the hook.
+    /// Publish the interact key (VK_MENU/VK_LWIN/VK_CONTROL/0), the
+    /// "interact taps" mode flag and the draw key to the hook (v0.9.3:
+    /// the draw key is needed for the taps-mode swallow decision — a
+    /// draw-key-held press must be swallowed so the drag creates ink
+    /// instead of leaking as a real drag).
     fn update_interact_hook(&self) {
         let (vk, is_win) = match self.prefs.interact_key.as_str() {
             "alt" => (0x12, false),
@@ -1270,6 +1334,14 @@ impl App {
         self.hook_shared
             .interact_taps
             .store(self.prefs.interact_taps, Ordering::SeqCst);
+        let (draw_vk, draw_is_win) = match self.prefs.draw_key.as_str() {
+            "shift" => (0x10, false),
+            "ctrl" => (0x11, false),
+            "win" => (0x5B, true),
+            _ => (0, false),
+        };
+        self.hook_shared.draw_vk.store(draw_vk, Ordering::SeqCst);
+        self.hook_shared.draw_is_win.store(draw_is_win, Ordering::SeqCst);
     }
 
     /// Label for the hint text ("Alt", "Win", "Ctrl" or "" when off).
@@ -1337,9 +1409,11 @@ impl App {
             interact_key: self.prefs.interact_key.clone(),
             interact_keeps_hand: self.prefs.interact_keeps_hand,
             interact_taps: self.prefs.interact_taps,
+            interact_taps_passthrough: self.prefs.interact_taps_passthrough,
             draw_key: self.prefs.draw_key.clone(),
             launch_at_login: self.prefs.launch_at_login,
             render_mode: self.prefs.render_mode.clone(),
+            toolbar_enabled: self.prefs.toolbar_enabled,
             toggle_label: hotkeys::display_label(&self.prefs.toggle_shortcut),
             clear_label: hotkeys::display_label(&self.prefs.clear_shortcut),
             shortcut_error: self.shortcut_error.clone(),
@@ -1488,6 +1562,12 @@ impl App {
             }
             SettingsChange::InteractTaps(b) => {
                 self.set_interact_taps(b);
+            }
+            SettingsChange::InteractTapsPassthrough(b) => {
+                self.set_interact_taps_passthrough(b);
+            }
+            SettingsChange::ToolbarEnabled(b) => {
+                self.set_toolbar_enabled(b);
             }
             SettingsChange::DrawKey(k) => {
                 self.prefs.draw_key = k;

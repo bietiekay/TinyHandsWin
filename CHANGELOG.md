@@ -3,6 +3,62 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.9.3
+
+### Fixed
+
+- **Ink drawing in "Invert: click passes through, hold key to tap"
+  mode** (reported issue): with the interact-taps mode on, a
+  draw-key-only press (e.g. Shift held, no interact key) was treated
+  as a real click by the tick, so no ink was created — and the hook
+  passed the press through to the OS as a real drag. The hook now
+  always claims a draw-key-held press in taps mode (swallowed), and
+  the tick no longer classifies it as a real click, so the hand draws
+  ink exactly as in the default mode. Covered by E2E step 14b
+  (swallowed draw drag, exactly one stroke, zero leaked downs).
+
+### Added
+
+- **"Tap + passthrough" option for interact-taps mode** (reported
+  issue): a new setting `interact_taps_passthrough` (default off,
+  checkbox in Settings → Hotkeys, shown with the "Invert" row). With
+  it on, the passthrough click additionally triggers the hand tap —
+  animation + sound — while the click still reaches the OS; the
+  interact-key click keeps its plain-tap behaviour. No change in the
+  default (non-taps) mode. Covered by E2E step 14c (1 leaked down +
+  hand held during the press).
+- **Enable/disable switch for the toolbar** (reported issue): a new
+  setting `toolbar_enabled` (default on, checkbox in Settings →
+  Toolbar). Disabling drops the toolbar panel live; enabling
+  recreates and reveals it; with the pointer off, the next
+  activation honours the pref. Covered by E2E step 16 (on → off →
+  on).
+- **Reactive topmost re-assert** (reported issue: some topmost
+  windows were drawn in front of the hand): the overlay, the capture
+  window and the toolbar panels now handle `WM_WINDOWPOSCHANGED` —
+  when another *visible* topmost window moves in front of them, they
+  re-assert `HWND_TOPMOST` immediately (shared 100 ms cooldown, new
+  `zorder` module), closing the up-to-250 ms window the periodic
+  0.25 s re-assert left open. The periodic re-assert stays as the
+  backstop. (The settings and wizard windows are intentionally not
+  topmost.)
+
+### Verified
+
+- **Getting-started wizard last page** (reported issue, third
+  report): E2E step 15 — physical page walking with
+  `IsWindowVisible`-based child enumeration — asserts Next hidden /
+  Done visible on the last page again on the v0.9.3 binary. The v0.9.0
+  layout defect was fixed in v0.9.1 and has not reproduced on any
+  v0.9.1+ binary; the report is consistent with a pre-v0.9.1
+  installation.
+
+### Development
+
+- E2E gate extended from 15 to 16 steps (step 14 gains the 14b draw
+  and 14c tap+passthrough sub-checks; new step 16 toggles the
+  toolbar).
+
 ## v0.9.2
 
 ### Fixed

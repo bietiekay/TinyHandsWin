@@ -67,6 +67,10 @@ pub struct Prefs {
     /// applies: a bare click taps the hand and holding the interact key
     /// makes the click pass through.
     pub interact_taps: bool,
+    /// "Tap + passthrough" (v0.9.3, only meaningful with
+    /// `interact_taps` on): an interact-key-held click also reaches the
+    /// OS; the hand still taps (animation + sound).
+    pub interact_taps_passthrough: bool,
     /// Draw-key modifier that must be held for drags to draw ink:
     /// "shift" | "ctrl" | "win" | "none" (none = drawing disabled;
     /// v0.3: plain clicks stay default behaviour).
@@ -77,6 +81,9 @@ pub struct Prefs {
     /// Show the ink-colour button in the toolbar
     /// (reference `showInkButton`).
     pub show_ink_button: bool,
+    /// Whether the bottom toolbar is shown at all (v0.9.3, default on;
+    /// toggleable in Settings → Toolbar).
+    pub toolbar_enabled: bool,
     /// Toolbar pinning (reference `pinnedStyles`, max 8).
     pub pinned_styles: Vec<String>,
     /// Toggle shortcut tokens, e.g. ["ctrl","alt","h"]
@@ -112,9 +119,11 @@ impl Default for Prefs {
             interact_key: styles::DEFAULT_INTERACT.to_string(),
             interact_keeps_hand: false,
             interact_taps: false,
+            interact_taps_passthrough: false,
             draw_key: styles::DEFAULT_DRAW_KEY.to_string(),
             ink_choice: styles::INK_MATCH.to_string(),
             show_ink_button: true,
+            toolbar_enabled: true,
             pinned_styles: styles::DEFAULT_PINNED.iter().map(|s| s.to_string()).collect(),
             toggle_shortcut: vec!["ctrl".into(), "alt".into(), "h".into()],
             clear_shortcut: vec!["ctrl".into(), "alt".into(), "x".into()],
@@ -241,9 +250,11 @@ mod tests {
         assert_eq!(p.interact_key, "alt");
         assert!(!p.interact_keeps_hand);
         assert!(!p.interact_taps);
+        assert!(!p.interact_taps_passthrough);
         assert_eq!(p.draw_key, "shift");
         assert_eq!(p.ink_choice, "match");
         assert!(p.show_ink_button);
+        assert!(p.toolbar_enabled);
         assert_eq!(p.render_mode, "overlay");
         assert_eq!(p.pinned_styles.len(), 6);
         assert!(p.pinned_styles.contains(&"laser".to_string()));

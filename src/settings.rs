@@ -138,6 +138,13 @@ pub enum SettingsChange {
     /// a bare click passes through as a real click, holding the
     /// interact key makes the hand tap.
     InteractTaps(bool),
+    /// "Tap + passthrough" (v0.9.3, only with `InteractTaps` on):
+    /// an interact-key-held click passes through to the OS as well;
+    /// the hand still taps (animation + sound).
+    InteractTapsPassthrough(bool),
+    /// "Enable toolbar" (v0.9.3, default on): the bottom toolbar is
+    /// created/revealed on activation and toggled live in the app.
+    ToolbarEnabled(bool),
     /// Draw-key modifier ("shift" | "ctrl" | "win" | "none").
     DrawKey(String),
     /// "Start TinyHands when I log in" (reference `launchAtLogin`).
@@ -187,8 +194,15 @@ pub struct SettingsState {
     /// "Interact taps" mode (v0.9): bare clicks pass through, a
     /// held interact key taps (see [`SettingsChange::InteractTaps`]).
     pub interact_taps: bool,
+    /// "Tap + passthrough" (v0.9.3, only with interact taps on): the
+    /// interact-key click also reaches the OS (see
+    /// [`SettingsChange::InteractTapsPassthrough`]).
+    pub interact_taps_passthrough: bool,
     /// Draw-key modifier: "shift" | "ctrl" | "win" | "none".
     pub draw_key: String,
+    /// Whether the bottom toolbar is enabled at all (v0.9.3, default
+    /// true; see [`SettingsChange::ToolbarEnabled`]).
+    pub toolbar_enabled: bool,
     pub launch_at_login: bool,
     /// Overlay render mode: "overlay" (GDI+ layered window) or
     /// "capture" (D3D11/D2D flip swap chain, live DWM background).
@@ -249,10 +263,15 @@ pub struct Settings {
     interact_combo: HWND,
     keepshand_check: HWND,
     interact_taps_check: HWND,
+    /// v0.9.3: tap + passthrough checkbox (Hotkeys tab, conditional
+    /// visibility like `interact_taps_check`).
+    tap_passthrough_check: HWND,
     toggle_btn: HWND,
     clear_btn: HWND,
     _hotkeys_group: HWND,
     login_check: HWND,
+    /// v0.9.3: "Enable toolbar" checkbox (Toolbar tab).
+    toolbar_enabled_check: HWND,
     /// Render-mode combo ("overlay" / "capture"); synced in
     /// `update_state` after a render-mode change.
     render_combo: HWND,
@@ -320,6 +339,8 @@ const ID_RENDER_COMBO: u16 = 121;
 const ID_HELP_BTN: u16 = 122;
 const ID_DRAW_KEY_COMBO: u16 = 123;
 const ID_INTERACT_TAPS_CHECK: u16 = 124;
+const ID_TAP_PASSTHROUGH_CHECK: u16 = 125;
+const ID_TOOLBAR_ENABLED_CHECK: u16 = 126;
 
 const WM_COMMAND: u32 = 0x0111;
 
@@ -351,9 +372,11 @@ struct ChildRegistry {
     interact_combo: isize,
     keepshand_check: isize,
     interact_taps_check: isize,
+    tap_passthrough_check: isize,
     toggle_btn: isize,
     clear_btn: isize,
     login_check: isize,
+    toolbar_enabled_check: isize,
     pin_list: isize,
     _pin_reset_btn: isize,
     hands_list: isize,
@@ -726,6 +749,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                 SettingsChange::InteractTaps,
                             )
                         }
+                        ID_TAP_PASSTHROUGH_CHECK => {
+                            push_check_state(
+                                hwin(r.tap_passthrough_check),
+                                SettingsChange::InteractTapsPassthrough,
+                            )
+                        }
+                        ID_TOOLBAR_ENABLED_CHECK => {
+                            push_check_state(
+                                hwin(r.toolbar_enabled_check),
+                                SettingsChange::ToolbarEnabled,
+                            )
+                        }
                         ID_LOGIN_CHECK => {
                             push_check_state(hwin(r.login_check), SettingsChange::LaunchAtLogin)
                         }
@@ -830,6 +865,7 @@ fn set_tab_visibility(
     current: i32,
     keepshand: HWND,
     interact_taps: HWND,
+    tap_passthrough: HWND,
     interact_on: bool,
 ) {
     for (i, list) in controls.iter().enumerate() {
@@ -844,7 +880,7 @@ fn set_tab_visibility(
         }
     }
     let show_kh = current == TAB_HOTKEYS && interact_on;
-    for h in [keepshand, interact_taps] {
+    for h in [keepshand, interact_taps, tap_passthrough] {
         let _ = unsafe {
             ShowWindow(
                 h,
@@ -1254,6 +1290,13 @@ impl Settings {
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             28, 214, 400, 20, ID_INTERACT_TAPS_CHECK, instance,
         )?;
+        // v0.9.3: tap + passthrough — indented under the "Invert" row,
+        // same conditional visibility (interact key on + Hotkeys tab).
+        let tap_passthrough_check = create_child(
+            hwnd, "Button", "Also tap (with sound) when the click passes through",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            44, 238, 384, 20, ID_TAP_PASSTHROUGH_CHECK, instance,
+        )?;
         let hotkeys_group = create_child(
             hwnd, "Button", "Hotkeys",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
@@ -1277,6 +1320,12 @@ impl Settings {
             "Click a style to pin it to the toolbar (max 8), click it again to unpin.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
             292, 96, 140, 100, 0, instance,
+        )?;
+        // v0.9.3: master switch for the toolbar (default on).
+        let toolbar_enabled_check = create_child(
+            hwnd, "Button", "Enable toolbar",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            28, 212, 252, 20, ID_TOOLBAR_ENABLED_CHECK, instance,
         )?;
         let toolbar_group = create_child(
             hwnd, "Button", "In your toolbar",
@@ -1461,20 +1510,21 @@ impl Settings {
              clear_label, clear_btn, shortcut_error, hotkeys_group,
              none, none],
             [pin_list, pin_reset_btn, pin_hint, toolbar_group,
-             none, none, none, none, none, none],
+             toolbar_enabled_check, none, none, none, none, none],
             [hands_list, add_hand, remove_hand, hands_error, hands_group,
              discovery_errors, none, none, none, none],
             [login_check, render_static, render_combo, help_btn,
              about_static, license_static, reference_static, reset_btn,
              general_group, none],
         ];
-        let tab_counts: [i32; TAB_COUNT] = [5, 7, 4, 8, 4, 6, 9];
+        let tab_counts: [i32; TAB_COUNT] = [5, 7, 4, 8, 5, 6, 9];
         set_tab_visibility(
             &tab_controls,
             &tab_counts,
             0,
             keepshand_check,
             interact_taps_check,
+            tap_passthrough_check,
             interact_on,
         );
         fill_combo(style_combo, &style_titles_with_marker(state), &state.style_ids, &state.current_style);
@@ -1560,9 +1610,11 @@ impl Settings {
                 interact_combo: interact_combo.0 as isize,
                 keepshand_check: keepshand_check.0 as isize,
                 interact_taps_check: interact_taps_check.0 as isize,
+                tap_passthrough_check: tap_passthrough_check.0 as isize,
                 toggle_btn: toggle_btn.0 as isize,
                 clear_btn: clear_btn.0 as isize,
                 login_check: login_check.0 as isize,
+                toolbar_enabled_check: toolbar_enabled_check.0 as isize,
                 pin_list: pin_list.0 as isize,
                 _pin_reset_btn: pin_reset_btn.0 as isize,
                 hands_list: hands_list.0 as isize,
@@ -1609,10 +1661,12 @@ impl Settings {
             interact_combo,
             keepshand_check,
             interact_taps_check,
+            tap_passthrough_check,
             toggle_btn,
             clear_btn,
             _hotkeys_group: hotkeys_group,
             login_check,
+            toolbar_enabled_check,
             render_combo,
             _render_static: render_static,
             _help_btn: help_btn,
@@ -1694,27 +1748,38 @@ impl Settings {
                 Some(WPARAM(if state.interact_taps { 1 } else { 0 })),
                 None,
             );
-            // "While holding" + "Invert" rows: only while the interact
-            // key is active AND the Hotkeys tab is the visible one
-            // (both are meaningless without an interact key).
+            let _ = SendMessageW(
+                self.tap_passthrough_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.interact_taps_passthrough { 1 } else { 0 })),
+                None,
+            );
+            // "While holding" + "Invert" + "Tap + passthrough" rows:
+            // only while the interact key is active AND the Hotkeys
+            // tab is the visible one (all are meaningless without an
+            // interact key).
             self.interact_on = state.interact_key != "off";
             let show_kh =
                 self.interact_on && query_tab_sel(self.tab) == TAB_HOTKEYS;
-            let _ = ShowWindow(
+            for h in [
                 self.keepshand_check,
-                if show_kh {
-                    SW_SHOWNOACTIVATE
-                } else {
-                    SW_HIDE
-                },
-            );
-            let _ = ShowWindow(
                 self.interact_taps_check,
-                if show_kh {
-                    SW_SHOWNOACTIVATE
-                } else {
-                    SW_HIDE
-                },
+                self.tap_passthrough_check,
+            ] {
+                let _ = ShowWindow(
+                    h,
+                    if show_kh {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            let _ = SendMessageW(
+                self.toolbar_enabled_check,
+                BM_SETCHECK,
+                Some(WPARAM(if state.toolbar_enabled { 1 } else { 0 })),
+                None,
             );
             let _ = SendMessageW(
                 self.login_check,
@@ -1886,6 +1951,7 @@ impl Settings {
                 t,
                 self.keepshand_check,
                 self.interact_taps_check,
+                self.tap_passthrough_check,
                 self.interact_on,
             );
         }

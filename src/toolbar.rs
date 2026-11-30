@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SystemParametersInfoW,
     SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA,
-    UpdateLayeredWindow, WNDCLASSW, WINDOW_EX_STYLE, WS_EX_LAYERED,
+    UpdateLayeredWindow, WNDCLASSW, WINDOWPOS, WINDOW_EX_STYLE, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
@@ -146,6 +146,7 @@ const GROWN_UP: i32 = 90;
 const GROWN_DOWN: i32 = 10;
 
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 
 // 0xAARRGGBB colours (GDI+ solid fills are pre-multiplied).
 const PANEL_FILL: u32 = 0x9E121212;
@@ -204,7 +205,8 @@ fn ensure_class() -> std::io::Result<()> {
 /// WndProc of the main panel + ink tray (the hint window is
 /// click-through and receives nothing): on WM_LBUTTONDOWN hit-test the
 /// stored rects, store the matching action in [`PENDING`], and swallow
-/// the click (LRESULT 0).
+/// the click (LRESULT 0). On `WM_WINDOWPOSCHANGED` the reactive
+/// topmost re-assert runs (v0.9.3, see `crate::zorder`).
 unsafe extern "system" fn toolbar_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -233,6 +235,14 @@ unsafe extern "system" fn toolbar_wnd_proc(
             }
         }
         return LRESULT(0);
+    }
+    if msg == WM_WINDOWPOSCHANGED {
+        // SAFETY: for WM_WINDOWPOSCHANGED Windows guarantees that a
+        // non-null `lparam` points to the message's `WINDOWPOS`; we
+        // only read it.
+        if l.0 != 0 {
+            crate::zorder::reassert_if_demoted(hwnd, &*(l.0 as *const WINDOWPOS));
+        }
     }
     unsafe { DefWindowProcW(hwnd, msg, _w, l) }
 }

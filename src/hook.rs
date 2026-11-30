@@ -5,9 +5,13 @@
 //! - `WH_MOUSE_LL`: while the pointer is active and not suspended,
 //!   swallows L/R/X button **down+up** events that are outside the
 //!   passthrough regions and not modified by the interact key — or, when
-//!   `interact_taps` mode is on, the exact opposite (the bare click passes
-//!   through and only the interact-key-held click is swallowed for the
-//!   hand tap). Everything
+//!   `interact_taps` mode is on, the exact opposite (the bare click
+//!   passes through; the interact-key-held click is swallowed for the
+//!   hand tap). In `interact_taps` mode the draw key additionally always
+//!   claims the press (v0.9.3): a draw-key drag must create ink, not
+//!   leak as a real drag. `interact_taps_passthrough` does not change the
+//!   hook decision — it only makes the app's tick play the tap
+//!   (animation + sound) for the passthrough click as well. Everything
 //!   else (mouse moves, wheel/scroll, non-button messages) passes through
 //!   untouched — except: while the pointer is *inactive* and the cursor is
 //!   over a published open settings dropdown list, wheel events are
@@ -68,6 +72,14 @@ pub struct HookShared {
     /// is inverted — a bare click passes through as a real click and
     /// holding the interact key makes the hand tap (swallowed).
     pub interact_taps: AtomicBool,
+    /// Virtual key of the draw key, or 0 when "none" (drawing disabled).
+    /// The hook needs it only for the `interact_taps` swallow decision
+    /// (v0.9.3): a draw-key-held press must stay swallowed so the drag
+    /// creates ink instead of leaking as a real drag.
+    pub draw_vk: AtomicU32,
+    /// True when the draw key is the Win key (hook checks both
+    /// `VK_LWIN` and `VK_RWIN`).
+    pub draw_is_win: AtomicBool,
     /// Current passthrough regions (taskbar, revealed toolbar, open
     /// menus). Written by the main thread, read by the hook.
     passthrough: Mutex<Vec<Rect>>,
@@ -103,6 +115,8 @@ impl HookShared {
             interact_vk: AtomicU32::new(0),
             interact_is_win: AtomicBool::new(false),
             interact_taps: AtomicBool::new(false),
+            draw_vk: AtomicU32::new(0),
+            draw_is_win: AtomicBool::new(false),
             passthrough: Mutex::new(Vec::new()),
             main_hwnd: AtomicIsize::new(0),
             pressed: AtomicU32::new(0),
@@ -224,6 +238,20 @@ fn interact_key_held(s: &HookShared) -> bool {
 fn key_state(vk: i32) -> bool {
     let state = unsafe { GetAsyncKeyState(vk) };
     state as u16 & 0x8000 != 0
+}
+
+/// True while the configured draw-key modifier is physically held
+/// (0 = "none" → never; Win → both L- and R-Win).
+fn draw_key_held(s: &HookShared) -> bool {
+    let vk = s.draw_vk.load(Ordering::SeqCst);
+    if vk == 0 {
+        return false;
+    }
+    if s.draw_is_win.load(Ordering::SeqCst) {
+        key_state(VK_LWIN.0 as i32) || key_state(VK_RWIN.0 as i32)
+    } else {
+        key_state(vk as i32)
+    }
 }
 
 /// True while any application has an open menu (mirrors
@@ -350,12 +378,19 @@ unsafe extern "system" fn mouse_hook_proc(
                 // In "interact taps" mode (v0.9) the interact key's role is
                 // inverted: a bare click is a real click (passes through)
                 // and only a key-held click is swallowed for the hand tap.
+                // v0.9.3: in taps mode the draw key additionally always
+                // claims the press, so a draw-key drag creates ink instead
+                // of leaking as a real drag (draw + interact held → draw
+                // wins). "Tap + passthrough" (v0.9.3) does not change this
+                // hook decision — it only makes the app's tick play the
+                // tap (animation + sound) for passthrough clicks too.
                 // With the mode off the decision is the reference default
                 // (key-held click passes through, bare click is swallowed).
                 let actionable = if s.interact_taps.load(Ordering::SeqCst) {
+                    let draw = draw_key_held(s);
                     s.active.load(Ordering::SeqCst)
                         && !s.suspended.load(Ordering::SeqCst)
-                        && interact_key_held(s)
+                        && (draw || interact_key_held(s))
                 } else {
                     s.active.load(Ordering::SeqCst)
                         && !s.suspended.load(Ordering::SeqCst)
@@ -465,9 +500,14 @@ unsafe extern "system" fn keyboard_hook_proc(
 /// callbacks are delivered on the installing thread).
 ///
 /// Contract (implemented per module docs):
-/// - mouse hook: swallow L/R/X down+up only when `active && !suspended &&
-///   (interact_held XOR interact_taps) && !in_passthrough(position)`;
-///   return 1 to swallow, else `CallNextHookEx`.
+/// - mouse hook: default mode swallows L/R/X down+up only when
+///   `active && !suspended && !interact_held && !in_passthrough(position)`;
+///   `interact_taps` mode inverts it (bare click passes, interact-held
+///   click swallows) and additionally always swallows a draw-key-held
+///   press (v0.9.3, so a draw-key drag creates ink).
+///   `interact_taps_passthrough` does not change the hook — it only
+///   affects the app's tick (tap + sound for passthrough clicks).
+///   Return 1 to swallow, else `CallNextHookEx`.
 /// - keyboard hook: swallow `VK_ESCAPE` key-down only when
 ///   `active && !suspended && !menu_open_system_wide()`; post
 ///   `WM_APP_ESC_EXIT` to `main_hwnd`.

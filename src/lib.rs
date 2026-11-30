@@ -33,6 +33,7 @@
 //! - [`app`] (`OverlayController` + `AppDelegate`) — orchestration
 //! - [`e2e`] (`E2ETest.swift`) — `--e2e-test` harness
 //! - [`render_test`] (`RenderTest.swift`) — `--render-test` harness
+//! - [`zorder`] — reactive topmost re-assert (`WM_WINDOWPOSCHANGED`, v0.9.3)
 
 pub mod app;
 pub mod armcomp;
@@ -62,3 +63,4 @@ pub mod styles;
 pub mod toolbar;
 pub mod tray;
 pub mod types;
+pub mod zorder;

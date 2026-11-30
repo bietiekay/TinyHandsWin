@@ -43,11 +43,12 @@ from the reference.
 | `SettingsView.swift` / `SettingsWindow.swift` | `settings.rs` | Native controls (combo/trackbar/checkbox) in 7 tabs (`SysTabControl32`); the "Make your own…" PNG picker uses the typed `OPENFILENAMEW` + `GetOpenFileNameW` (v0.6.0, feature `Win32_UI_Controls_Dialogs`) |
 | (new) `wizard.rs` | Getting-started wizard | 3-page explainer window, first start + tray menu ("Help / Getting started") / settings button |
 | (new) `discovery.rs` | Auto-discovery of extra hand assets | `hand_<id>.png` in the assets folder beyond the built-ins → extra pointer styles (v0.6.0); registry read by `styles`/`prefs`/`toolbar`/`app` |
+| (new) `zorder.rs` | Reactive topmost re-assert (v0.9.3) | `WM_WINDOWPOSCHANGED` handler shared by overlay/capture/toolbar: when a visible topmost window moves in front, re-assert `HWND_TOPMOST` (100 ms cooldown) |
 | `Preferences.swift` | `prefs.rs` | JSON in `%APPDATA%\TinyHandsWin\settings.json` |
 | `TapSound.swift` | `sound.rs` | `PlaySoundW` with the 6 original WAVs |
 | `Log.swift` | `log.rs` | `%LOCALAPPDATA%\TinyHandsWin\logs\TinyHand.log` |
 | `RenderTest.swift` | `render_test.rs` | `--render-test` (37 panels, PNG) |
-| `E2ETest.swift` | `e2e.rs` | `--e2e-test` (13 steps incl. draw-key gating + hotkey toggle, `SendInput`) |
+| `E2ETest.swift` | `e2e.rs` | `--e2e-test` (16 steps incl. draw-key gating, hotkey toggle, interact-taps draw/tap+passthrough, wizard, toolbar enable/disable; `SendInput`) |
 
 ## 2. Architecture
 
@@ -71,6 +72,19 @@ which uses two run loops on macOS):
   (atomics + short mutexes) — the hook callback does only O(1) work
   (the hook callback must stay < 300 ms, otherwise Windows drops the
   hook).
+- **Reactive topmost re-assert (v0.9.3, `zorder.rs`):** Windows has no
+  window levels, so a newly created visible topmost window (video
+  call, file explorer, IDE) can land in front of the hand. The app
+  re-asserts `HWND_TOPMOST` two ways: (a) the tick loop does it
+  periodically (0.25 s, backstop — `App::tick` step 8) and (b) the
+  overlay, capture and toolbar window procs handle
+  `WM_WINDOWPOSCHANGED` — `zorder::reassert_if_demoted` checks the
+  `WINDOWPOS.hwndInsertAfter` entry (special values
+  HWND_TOP/BOTTOM/TOPMOST/NOTOPMOST and null are skipped) and, if it
+  is a *visible* `WS_EX_TOPMOST` window, re-asserts `HWND_TOPMOST`
+  immediately behind a shared 100 ms CAS cooldown. Settings and
+  wizard windows are intentionally not reactive (interactive
+  windows).
 
 State machine (1:1 from the reference):
 

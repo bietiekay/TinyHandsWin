@@ -77,12 +77,19 @@
 //! 13. **Esc** — synthetic `VK_ESCAPE` down+up → `active = false` and
 //!     the system cursor is re-shown (the hide count is balanced back
 //!     to zero, `cursor_hidden()` false).
-//! 14. **Interact taps mode (v0.9)** — the pointer is re-activated and
-//!     `interact_taps` is turned on: the click-through contract of step
-//!     9 is inverted — a plain click must now pass through the overlay
-//!     (**exactly 1** new down on the bg window) while an
-//!     interact-key-modified click is swallowed for the hand tap
-//!     (**0** new downs). The flag is reset afterwards.
+//! 14. **Interact taps mode (v0.9) + v0.9.3 refinements** — the pointer
+//!     is re-activated and `interact_taps` is turned on: the
+//!     click-through contract of step 9 is inverted — a plain click must
+//!     now pass through the overlay (**exactly 1** new down on the bg
+//!     window) while an interact-key-modified click is swallowed for the
+//!     hand tap (**0** new downs). v0.9.3 additions: (14b) a
+//!     draw-key-only drag must stay swallowed (**0** new downs) and
+//!     create exactly one ink stroke (the Issue-1 regression: in taps
+//!     mode the tick used to treat a draw-key press as a real click);
+//!     (14c) with `interact_taps_passthrough` on, the plain click still
+//!     reaches the bg window (**exactly 1** new down) while the hand
+//!     still taps (`is_held()` during the press). Both flags are reset
+//!     afterwards.
 //! 15. **Getting-started wizard (v0.9.1)** — a standalone wizard
 //!     instance (Test mode creates no app wizard) is opened on the
 //!     virtual screen. Regression for the v0.9.0 layout defect (bottom
@@ -93,6 +100,12 @@
 //!     2) with Next hidden / Done visible on the last page; Done closes
 //!     the wizard (closed flag + window hidden). The app is deactivated
 //!     first, so the hooks do not swallow the clicks.
+//! 16. **Toolbar enable/disable (v0.9.3)** — `toolbar_enabled` (default
+//!     on) is the master switch for the bottom toolbar: after
+//!     re-activation the revealed panel must be visible; toggling it
+//!     off drops the panel live (`toolbar_revealed()` false); toggling
+//!     it back on recreates + reveals it again. The default (on) is
+//!     restored.
 //!
 //! Every step prints a labelled assertion result (reference style);
 //! the exit code is 0 when all expectations hold, 1 otherwise.
@@ -1094,18 +1107,28 @@ pub fn run() -> i32 {
         );
         passed += ok13 as i32;
 
-        // ---- [14 interact taps mode (v0.9)] ----------------------------------
+        // ---- [14 interact taps mode (v0.9) + v0.9.3 refinements] ------------
         // With `interact_taps` on the click-through contract of step 9 is
         // inverted: a plain click must pass through (1 new down) while an
         // interact-key-modified click is swallowed for the hand tap (0 new
-        // downs). Step 13 turned the pointer off, so re-activate first;
-        // the bg window from step 9 is still alive.
+        // downs). v0.9.3 additions: (14b) a draw-key-only drag must stay
+        // swallowed (0 new downs) and create exactly one ink stroke (the
+        // Issue-1 regression: the tick used to treat a draw-key press as a
+        // real click in taps mode); (14c) with `interact_taps_passthrough`
+        // on, the plain click still reaches the bg window (1 new down)
+        // while the hand still taps. Step 13 turned the pointer off, so
+        // re-activate first; the bg window from step 9 is still alive.
         app.activate().expect("re-activate for interact-taps step");
         app.set_interact_taps(true);
         app.pump(0.2);
         let vk = app.interact_vk();
+        let dvk = app.draw_vk();
         let mut taps_plain = 0i32;
         let mut taps_key = 0i32;
+        let mut taps_draw_leak = 0i32;
+        let mut taps_draw_strokes = 0usize;
+        let mut taps_pt_leak = 0i32;
+        let mut taps_pt_held = false;
         if vk != 0 {
             send_mouse_move(bg_center.x, bg_center.y);
             if let Some(bg) = bg_hwnd {
@@ -1137,12 +1160,58 @@ pub fn run() -> i32 {
             send_key(VIRTUAL_KEY(vk as u16), false);
             app.pump(0.15);
             taps_key = bg_downs() - d1;
+            // (14b) v0.9.3 / Issue 1 regression: draw key held (no
+            // interact key) → the press is swallowed (0 leaks) and the
+            // hand creates ink. `clear_ink()` first so the stroke count
+            // is a clean 0→1.
+            if dvk != 0 {
+                app.clear_ink();
+                app.pump(0.1);
+                let d2 = bg_downs();
+                send_key(VIRTUAL_KEY(dvk as u16), true);
+                app.pump(0.15);
+                send_mouse_down();
+                app.pump(0.1);
+                for k in 1..=20 {
+                    let t = Pt::new(
+                        bg_center.x + 6.0 * k as f32,
+                        bg_center.y + 20.0 * (k as f64 / 5.0).sin() as f32,
+                    );
+                    send_mouse_move(t.x, t.y);
+                    app.pump(0.05);
+                }
+                app.pump(0.1);
+                taps_draw_strokes = app.stroke_count();
+                send_mouse_up();
+                app.pump(0.15);
+                send_key(VIRTUAL_KEY(dvk as u16), false);
+                app.pump(0.1);
+                taps_draw_leak = bg_downs() - d2;
+            }
+            // (14c) v0.9.3 / Issue 5: "tap + passthrough" on → the plain
+            // click reaches the OS (1 new down) and the hand still taps
+            // (held during the press).
+            app.set_interact_taps_passthrough(true);
+            app.pump(0.15);
+            let d3 = bg_downs();
+            send_mouse_down();
+            app.pump(0.15);
+            taps_pt_held = app.is_held();
+            send_mouse_up();
+            app.pump(0.15);
+            taps_pt_leak = bg_downs() - d3;
             // Restore the default (reference) behaviour.
+            app.set_interact_taps_passthrough(false);
             app.set_interact_taps(false);
         }
-        let ok14 = vk == 0 || (taps_plain == 1 && taps_key == 0);
+        let ok14 = vk == 0
+            || (taps_plain == 1
+                && taps_key == 0
+                && (dvk == 0 || (taps_draw_leak == 0 && taps_draw_strokes == 1))
+                && taps_pt_leak == 1
+                && taps_pt_held);
         println!(
-            "[14 interact taps] plain leak={taps_plain}, key-held leak={taps_key} (vk={vk}) {}",
+            "[14 interact taps] plain leak={taps_plain}, key-held leak={taps_key}, draw leak={taps_draw_leak} strokes={taps_draw_strokes}, tap+passthrough leak={taps_pt_leak} held={taps_pt_held} (vk={vk}) {}",
             ok_label(ok14)
         );
         passed += ok14 as i32;
@@ -1258,6 +1327,32 @@ pub fn run() -> i32 {
             }
         }
         passed += wizard_ok.unwrap_or(false) as i32;
+
+        // ---- [16 toolbar enable/disable (v0.9.3)] --------------------------
+        // `toolbar_enabled` (default on) is the master switch for the
+        // bottom toolbar: with it on, activation creates + reveals the
+        // panel; toggling it off while active drops the panel live;
+        // toggling it back on recreates + reveals it. Step 15 left the
+        // pointer deactivated, so re-activate first (default pref on →
+        // activate() creates the toolbar).
+        app.activate().expect("re-activate for toolbar-toggle step");
+        app.pump(0.3);
+        let tb_on1 = app.toolbar_revealed();
+        app.set_toolbar_enabled(false);
+        app.pump(0.1);
+        let tb_off = app.toolbar_revealed();
+        app.set_toolbar_enabled(true);
+        app.pump(0.3);
+        let tb_on2 = app.toolbar_revealed();
+        let ok16 = tb_on1 && !tb_off && tb_on2;
+        println!(
+            "[16 toolbar toggle] on={} off_absent={} re_on={} {}",
+            tb_on1,
+            !tb_off,
+            tb_on2,
+            ok_label(ok16)
+        );
+        passed += ok16 as i32;
     }))
     .is_err();
 
@@ -1282,8 +1377,8 @@ pub fn run() -> i32 {
     }
     send_mouse_move(center.x, center.y);
 
-    println!("e2e: {passed}/15 pass");
-    if passed == 15 {
+    println!("e2e: {passed}/16 pass");
+    if passed == 16 {
         0
     } else {
         1

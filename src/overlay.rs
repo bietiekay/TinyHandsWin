@@ -21,8 +21,10 @@
 //!   coordinates and positions the window** (docs/PORTING.md).
 //! - `reassert_topmost`: `SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
 //!   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)` (Windows has no window
-//!   levels; the main thread re-asserts periodically, see
-//!   docs/PORTING.md).
+//!   levels; the main thread re-asserts periodically as a backstop, and
+//!   the wnd_proc re-asserts *reactively* on `WM_WINDOWPOSCHANGED` via
+//!   `zorder::reassert_if_demoted` when a visible topmost window moves
+//!   in front — v0.9.3, see docs/PORTING.md).
 //!
 //! GDI+ is main-thread-affine in this app: every call in this module
 //! runs on the main thread (see docs/PORTING.md).
@@ -38,8 +40,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HWND_TOPMOST, MoveWindow,
     RegisterClassW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOMOVE, SWP_NOSIZE, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WM_WINDOWPOSCHANGED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP, WINDOWPOS,
 };
 
 use crate::gdiplus::{self, Framebuffer, PersistentGraphics};
@@ -53,14 +56,23 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// The window procedure: pure default handling (the overlay owns no
-/// message state; all painting happens through the layered surface).
+/// The window procedure: default handling plus the reactive topmost
+/// re-assert (v0.9.3, see `crate::zorder`). The overlay owns no other
+/// message state; all painting happens through the layered surface.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        // SAFETY: for WM_WINDOWPOSCHANGED Windows guarantees that a
+        // non-null `lparam` points to the message's `WINDOWPOS`; we
+        // only read it.
+        if lparam.0 != 0 {
+            crate::zorder::reassert_if_demoted(hwnd, &*(lparam.0 as *const WINDOWPOS));
+        }
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 

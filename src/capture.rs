@@ -136,7 +136,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, MoveWindow,
     RegisterClassW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW, WS_EX_NOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW, WINDOWPOS, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -152,6 +152,7 @@ use crate::types::Rect;
 const CLASS_NAME: &str = "TinyHandsWinCapture";
 const WINDOW_TITLE: &str = "TinyHandsWinCapture";
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 const HTTRANSPARENT: isize = -1;
 const D3D11_SDK_VERSION: u32 = 7;
 
@@ -175,7 +176,9 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// The window procedure: click-through for `WM_NCHITTEST` (a swap-chain
 /// window must not swallow clicks; the app's hook decides input
-/// separately), default handling otherwise.
+/// separately), the reactive topmost re-assert on
+/// `WM_WINDOWPOSCHANGED` (v0.9.3, see `crate::zorder`), and default
+/// handling otherwise.
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -184,6 +187,15 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     if msg == WM_NCHITTEST {
         return LRESULT(HTTRANSPARENT);
+    }
+    if msg == WM_WINDOWPOSCHANGED {
+        // SAFETY: for WM_WINDOWPOSCHANGED Windows guarantees that a
+        // non-null `lparam` points to the message's `WINDOWPOS`; we
+        // only read it.
+        if l.0 != 0 {
+            crate::zorder::reassert_if_demoted(hwnd, &*(l.0 as *const WINDOWPOS));
+        }
+        return DefWindowProcW(hwnd, msg, w, l);
     }
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
