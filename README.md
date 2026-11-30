@@ -1,6 +1,6 @@
 # TinyHandsWin
 
-**Version 0.9.1** — the version comes from `version` in
+**Version 0.9.2** — the version comes from `version` in
 [`Cargo.toml`](Cargo.toml) (single source of truth) and is surfaced
 by the app via `CARGO_PKG_VERSION`: the About box in the settings,
 the tray tooltip and the start log line.
@@ -32,7 +32,7 @@ drawing behaviour and the same hotkeys, as a native Windows app
 |---|---|
 | **Tiny-Tap** | Click → the hand "taps" (press animation + tap sound); the click never reaches the app underneath |
 | **Drawing** | Hold **Shift** (the draw key, selectable in settings: Shift/Ctrl/Win/off) and drag → ink stroke (smooth, rounded ends, freeze + fade) — without a held draw key, normal clicks keep their default behaviour (tiny tap or passthrough); Ctrl+Alt+X or Clear wipes everything |
-| **Real click** | Default: Alt (the interact key) + click → the click passes through, the hand hides, the system cursor is visible; with "Interact taps" mode (v0.9) this is inverted: a bare click passes through and holding the interact key taps |
+| **Real click** | Default: Alt (the interact key) + click → the click passes through, the hand stays visible, the system cursor is visible (v0.9.1: the hand is no longer dropped for real clicks); with "Interact taps" mode (v0.9) this is inverted: a bare click passes through and holding the interact key taps |
 | **Pointer on/off** | ⌃⌥H, tray icon (left click) or the tray menu (both work, the pointer on **or** off — v0.4: two tray-click fixes, see [docs/PORTING.md](docs/PORTING.md) §5) |
 | **System cursor** | While the pointer is active the system cursor is **hidden** (the hand is the pointer); the cursor reappears over taskbar/toolbar, while the interact key is held, and on deactivation (v0.4). Self-heal: if the app was force-killed while the cursor was hidden, the next start automatically restores the `ShowCursor` balance |
 | **Esc** | Clear the ink **and** turn the pointer off |
@@ -71,12 +71,12 @@ path (up to 8 levels — dev trees) and then `<cwd>\assets`.
 ### Distribution
 
 Ready-made zips live in the repo root (latest:
-`TinyHandsWin-0.9.1-win64.zip`) with `TinyHandsWin.exe`,
+`TinyHandsWin-0.9.2-win64.zip`) with `TinyHandsWin.exe`,
 `assets/` (37 hand PNGs: the 36 built-ins + the discovered demo asset
 `hand_cat.png`, menubar icons, 6 tap sounds), `LICENSE` and `README.md`.
 Content: unzip and start `TinyHandsWin.exe` — `assets/` sits directly
 next to the EXE and the app finds it via the EXE path without further
-setup. The v0.9.1 distribution zip is produced at release time.
+setup. The v0.9.2 distribution zip is produced at release time.
 
 ## Usage
 
@@ -133,7 +133,7 @@ Windows mechanics differ; the most important documented deviations
 cargo check                                   # must be clean
 cargo test                                    # 62 unit tests
 target\release\tinyhands-win.exe --render-test out.png   # 37 style panels
-target\release\tinyhands-win.exe --e2e-test              # E2E (SendInput + catcher), 14/14
+target\release\tinyhands-win.exe --e2e-test              # E2E (SendInput + catcher), 15/15
 target\release\tinyhands-win.exe --capture-test          # capture mode (5 expectations), 5/5
 ```
 
@@ -147,6 +147,7 @@ diagnosis:
 |---|---|
 | `addhandprobe` | Drives the "Make your own…" flow in the live app with real `SendInput` keyboard/mouse events (`addhandprobe.exe <png>` fires the add-hand button, focuses the dialog's filename edit, types the path, presses Enter; `addhandprobe.exe dump` lists the app's top-level windows). Documented quirk: the modern common file dialog ignores synthetic `WM_COMMAND` IDOK/EN_CHANGE — only hardware-level input through the system input queue works |
 | `dialogprobe` | Standalone `GetOpenFileNameW` probe (typed `OPENFILENAMEW`, fresh console thread, no owner window) |
+| `dragprobe` | Hand-tracking check during click-drag on the natural render path (no forced render): hand-pixel centroid in the E2E background window before and after a click-drag — overlay mode, capture mode, and a real click-drag with the interact key held (v0.9.1 contract: the hand stays visible and follows the drag) |
 | `handprobe` | Reproduces the custom-hand import pipeline in-process (`add` / `load` / `pixels` / `measure`) |
 | `settingsprobe` | One-shot capability probe for the settings window (43 children, tab labels, combo ground truth) |
 | `settingsprobe2` | Standalone tab-control / trackbar experiment (tab-label `cch` variants, `TBM_GETPOS`) |
@@ -163,6 +164,7 @@ diagnosis:
 | `combodump` | Live combo-box / listbox ground-truth dump for the running settings window (incl. `scrolltest`, `wheeltest`, `clickrow`, `snap`) |
 | `comboprobe` | Standalone combo-box bisection probe (fresh top-level window, env flags mirroring app-process context elements) |
 | `hotkeyprobe` / `hotkeyprobe2` | Hotkey ownership + delivery probes (multi-chord pipeline, isolating Shift-modifier behaviour) |
+| `hotkeyreg_probe` | Tries `RegisterHotKey` for the app's default chords (Ctrl+Alt+H / Ctrl+Alt+X) on a hidden `WS_POPUP` window like `App::new` and reports the Win32 error code (1409 = chord already held by another app/thread) |
 | `hotkeytest` | Sends the app's default toggle chord (Ctrl+Alt+H) via `SendInput` to verify the live app's pump loop |
 | `keychord` | Synthesizes the Ctrl+Alt+H (or Ctrl+Alt+X) chord via `SendInput` — live verification for Normal-mode global hotkeys |
 | `chordy` | Sends the re-registered toggle chord to prove the new hotkey works end to end |

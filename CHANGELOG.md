@@ -3,6 +3,48 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.9.2
+
+### Fixed
+
+- **README (Features table): the "Real click" row still described the
+  pre-v0.9.1 behaviour** ("the hand hides"). Updated to the v0.9.1
+  contract: on real-click passthrough the hand stays visible and the
+  system cursor appears.
+- **README (Tests): the E2E gate count still said 14/14** — it has been
+  15/15 since the v0.9.1 wizard step.
+
+### Verified
+
+- **Hand tracking during click-drag** (reported after v0.9.1, not
+  reproducible on the v0.9.1 binary): the hand follows the cursor on
+  the natural render path (no forced render) during a swallowed
+  click-drag in both render modes (overlay, capture) and during a real
+  click-drag with the interact key held (the v0.9.1 contract: the hand
+  stays visible and follows). Verified with the new `dragprobe`
+  diagnostic and the E2E gate (15/15). The report matches the v0.9.0
+  regression (hand dropped while the interact key was held — see
+  v0.9.1 "Fixed"), i.e. pre-v0.9.1 behaviour.
+- **Getting-started wizard last page** (reported after v0.9.1, not
+  reproducible on the v0.9.1 binary): E2E step 15 asserts Next hidden /
+  Done visible on the last page with physical page walking; a live
+  child-window enumeration of the shipped binary confirms the page
+  states (page 1: Back disabled, Next visible, Done hidden). Matches
+  the v0.9.0 defect fixed in v0.9.1 (c).
+
+### Development tools
+
+- New dev probe `src/bin/dragprobe.rs` (not shipped): checks hand
+  tracking during click-drag — hand-pixel centroid in the E2E
+  background window before and after a click-drag on the natural
+  render path, across overlay and capture render modes plus a real
+  click-drag with the interact key held.
+- New dev probe `src/bin/hotkeyreg_probe.rs` (not shipped):
+  `RegisterHotKey` check for the default chords (Ctrl+Alt+H /
+  Ctrl+Alt+X) on a hidden window, with the Win32 error code (1409 =
+  chord already held by another app or thread) — the diagnostic that
+  isolated the E2E step-11 failures to a stale running instance.
+
 ## v0.9.1
 
 ### Fixed
