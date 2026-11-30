@@ -77,6 +77,12 @@
 //! 13. **Esc** — synthetic `VK_ESCAPE` down+up → `active = false` and
 //!     the system cursor is re-shown (the hide count is balanced back
 //!     to zero, `cursor_hidden()` false).
+//! 14. **Interact taps mode (v0.9)** — the pointer is re-activated and
+//!     `interact_taps` is turned on: the click-through contract of step
+//!     9 is inverted — a plain click must now pass through the overlay
+//!     (**exactly 1** new down on the bg window) while an
+//!     interact-key-modified click is swallowed for the hand tap
+//!     (**0** new downs). The flag is reset afterwards.
 //!
 //! Every step prints a labelled assertion result (reference style);
 //! the exit code is 0 when all expectations hold, 1 otherwise.
@@ -1006,6 +1012,59 @@ pub fn run() -> i32 {
             ok_label(ok13)
         );
         passed += ok13 as i32;
+
+        // ---- [14 interact taps mode (v0.9)] ----------------------------------
+        // With `interact_taps` on the click-through contract of step 9 is
+        // inverted: a plain click must pass through (1 new down) while an
+        // interact-key-modified click is swallowed for the hand tap (0 new
+        // downs). Step 13 turned the pointer off, so re-activate first;
+        // the bg window from step 9 is still alive.
+        app.activate().expect("re-activate for interact-taps step");
+        app.set_interact_taps(true);
+        app.pump(0.2);
+        let vk = app.interact_vk();
+        let mut taps_plain = 0i32;
+        let mut taps_key = 0i32;
+        if vk != 0 {
+            send_mouse_move(bg_center.x, bg_center.y);
+            if let Some(bg) = bg_hwnd {
+                for _ in 0..3 {
+                    reassert_bg_below_overlay(bg, app.overlay_hwnd());
+                    app.force_render();
+                    if overlay_directly_above(bg, app.overlay_hwnd()) {
+                        break;
+                    }
+                    app.pump(0.1);
+                }
+            }
+            app.pump(0.1);
+            // Plain click: with taps mode on it passes through.
+            let d0 = bg_downs();
+            send_mouse_down();
+            app.pump(0.1);
+            send_mouse_up();
+            app.pump(0.15);
+            taps_plain = bg_downs() - d0;
+            // Interact-key click: swallowed → hand tap, nothing below.
+            send_key(VIRTUAL_KEY(vk as u16), true);
+            app.pump(0.15);
+            let d1 = bg_downs();
+            send_mouse_down();
+            app.pump(0.1);
+            send_mouse_up();
+            app.pump(0.1);
+            send_key(VIRTUAL_KEY(vk as u16), false);
+            app.pump(0.15);
+            taps_key = bg_downs() - d1;
+            // Restore the default (reference) behaviour.
+            app.set_interact_taps(false);
+        }
+        let ok14 = vk == 0 || (taps_plain == 1 && taps_key == 0);
+        println!(
+            "[14 interact taps] plain leak={taps_plain}, key-held leak={taps_key} (vk={vk}) {}",
+            ok_label(ok14)
+        );
+        passed += ok14 as i32;
     }))
     .is_err();
 
@@ -1030,8 +1089,8 @@ pub fn run() -> i32 {
     }
     send_mouse_move(center.x, center.y);
 
-    println!("e2e: {passed}/13 pass");
-    if passed == 13 {
+    println!("e2e: {passed}/14 pass");
+    if passed == 14 {
         0
     } else {
         1

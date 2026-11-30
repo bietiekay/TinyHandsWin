@@ -4,7 +4,10 @@
 //!
 //! - `WH_MOUSE_LL`: while the pointer is active and not suspended,
 //!   swallows L/R/X button **down+up** events that are outside the
-//!   passthrough regions and not modified by the interact key. Everything
+//!   passthrough regions and not modified by the interact key — or, when
+//!   `interact_taps` mode is on, the exact opposite (the bare click passes
+//!   through and only the interact-key-held click is swallowed for the
+//!   hand tap). Everything
 //!   else (mouse moves, wheel/scroll, non-button messages) passes through
 //!   untouched — except: while the pointer is *inactive* and the cursor is
 //!   over a published open settings dropdown list, wheel events are
@@ -61,6 +64,10 @@ pub struct HookShared {
     /// True when the interact key is the Win key (hook checks both
     /// `VK_LWIN` and `VK_RWIN`).
     pub interact_is_win: AtomicBool,
+    /// "Interact taps" mode (v0.9): when true, the interact key's role
+    /// is inverted — a bare click passes through as a real click and
+    /// holding the interact key makes the hand tap (swallowed).
+    pub interact_taps: AtomicBool,
     /// Current passthrough regions (taskbar, revealed toolbar, open
     /// menus). Written by the main thread, read by the hook.
     passthrough: Mutex<Vec<Rect>>,
@@ -95,6 +102,7 @@ impl HookShared {
             suspended: AtomicBool::new(false),
             interact_vk: AtomicU32::new(0),
             interact_is_win: AtomicBool::new(false),
+            interact_taps: AtomicBool::new(false),
             passthrough: Mutex::new(Vec::new()),
             main_hwnd: AtomicIsize::new(0),
             pressed: AtomicU32::new(0),
@@ -339,9 +347,20 @@ unsafe extern "system" fn mouse_hook_proc(
                 }
             }
             if is_down {
-                let actionable = s.active.load(Ordering::SeqCst)
-                    && !s.suspended.load(Ordering::SeqCst)
-                    && !interact_key_held(s);
+                // In "interact taps" mode (v0.9) the interact key's role is
+                // inverted: a bare click is a real click (passes through)
+                // and only a key-held click is swallowed for the hand tap.
+                // With the mode off the decision is the reference default
+                // (key-held click passes through, bare click is swallowed).
+                let actionable = if s.interact_taps.load(Ordering::SeqCst) {
+                    s.active.load(Ordering::SeqCst)
+                        && !s.suspended.load(Ordering::SeqCst)
+                        && interact_key_held(s)
+                } else {
+                    s.active.load(Ordering::SeqCst)
+                        && !s.suspended.load(Ordering::SeqCst)
+                        && !interact_key_held(s)
+                };
                 // Right-downs are rare: log the full decision so the
                 // log file is the only channel for the user's machine
                 // (diagnoses "tray right-click dead with pointer on").
@@ -447,8 +466,8 @@ unsafe extern "system" fn keyboard_hook_proc(
 ///
 /// Contract (implemented per module docs):
 /// - mouse hook: swallow L/R/X down+up only when `active && !suspended &&
-///   !interact_held && !in_passthrough(position)`; return 1 to swallow,
-///   else `CallNextHookEx`.
+///   (interact_held XOR interact_taps) && !in_passthrough(position)`;
+///   return 1 to swallow, else `CallNextHookEx`.
 /// - keyboard hook: swallow `VK_ESCAPE` key-down only when
 ///   `active && !suspended && !menu_open_system_wide()`; post
 ///   `WM_APP_ESC_EXIT` to `main_hwnd`.

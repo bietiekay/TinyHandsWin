@@ -271,6 +271,7 @@ fn build_state() -> SettingsState {
         sound_laser: false,
         interact_key: "off".to_string(),
         interact_keeps_hand: true,
+        interact_taps: false,
         draw_key: "shift".to_string(),
         launch_at_login: false,
         render_mode: "overlay".to_string(),

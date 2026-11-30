@@ -13,6 +13,9 @@
 //!              ON-IDLE ◀──────────────────────┘
 //!   interact key (Alt) held → INTERACT: real click passes through,
 //!   system cursor visible, hand hidden.
+//!   "Interact taps" mode (v0.9, `Prefs::interact_taps`): the role is
+//!   inverted — no key held = real click passthrough, key held = hand
+//!   tap (swallowed).
 //!   Esc / tray / menu → exit() = clear ink + deactivate.
 //! ```
 //!
@@ -625,15 +628,22 @@ impl App {
             return;
         }
 
-        // 2. Interact key (real click) state.
+        // 2. Interact key (real click) state. In "interact taps" mode
+        //    (v0.9) the role is inverted: no key held = real click
+        //    passthrough, key held = hand tap.
         self.interact = self.interact_key_down();
+        let real_click = if self.prefs.interact_taps {
+            !self.interact
+        } else {
+            self.interact
+        };
 
         // 3. Cursor management (hide the system cursor while the
-        //    pointer owns the input; show it for interact / passthrough
-        //    — unless `interact_keeps_hand` keeps the hand visible
-        //    instead, reference `interactKeepsHand`: "The hand stays,
-        //    in menus too.").
-        let real_cursor = self.interact && !self.prefs.interact_keeps_hand;
+        //    pointer owns the input; show it for real click /
+        //    passthrough — unless `interact_keeps_hand` keeps the hand
+        //    visible instead, reference `interactKeepsHand`: "The hand
+        //    stays, in menus too.").
+        let real_cursor = real_click && !self.prefs.interact_keeps_hand;
         let want_hidden = !real_cursor && !over_passthrough && self.now_guard_clear(now);
         self.manage_cursor(want_hidden);
         self.pointer_hidden = real_cursor;
@@ -670,7 +680,7 @@ impl App {
                 || types::mouse_button_down(VK_RBUTTON.0)
                 || types::mouse_button_down(VK_XBUTTON1.0)
                 || types::mouse_button_down(VK_XBUTTON2.0);
-        if self.interact {
+        if real_click {
             // Real click passes through; no tap, no draw.
             if self.held && !btn_down {
                 // interact release → guard window (reference).
@@ -1118,6 +1128,20 @@ impl App {
         self.hook_shared.interact_vk.load(Ordering::SeqCst) as i32
     }
 
+    /// Toggle "interact taps" mode (v0.9) and republish it to the hook
+    /// so the click-through/tap decision flips immediately. The hook
+    /// reads the flag per event, so a live toggle must not wait for the
+    /// next `activate()`. Also exposed for the e2e harness.
+    pub fn set_interact_taps(&mut self, on: bool) {
+        self.prefs.interact_taps = on;
+        let _ = self.prefs.save();
+        self.update_interact_hook();
+        log::log(&format!(
+            "interact taps mode → {}",
+            if on { "on" } else { "off" }
+        ));
+    }
+
     /// The draw-key VK code from prefs (0 when the draw key is "none",
     /// i.e. drawing disabled) — for the e2e harness to hold the key
     /// while dragging.
@@ -1233,7 +1257,8 @@ impl App {
         }
     }
 
-    /// Publish the interact key to the hook (VK_MENU/VK_LWIN/VK_CONTROL/0).
+    /// Publish the interact key (VK_MENU/VK_LWIN/VK_CONTROL/0) and the
+    /// "interact taps" mode flag to the hook.
     fn update_interact_hook(&self) {
         let (vk, is_win) = match self.prefs.interact_key.as_str() {
             "alt" => (0x12, false),
@@ -1243,6 +1268,9 @@ impl App {
         };
         self.hook_shared.interact_vk.store(vk, Ordering::SeqCst);
         self.hook_shared.interact_is_win.store(is_win, Ordering::SeqCst);
+        self.hook_shared
+            .interact_taps
+            .store(self.prefs.interact_taps, Ordering::SeqCst);
     }
 
     /// Label for the hint text ("Alt", "Win", "Ctrl" or "" when off).
@@ -1309,6 +1337,7 @@ impl App {
             sound_laser: self.prefs.sound_laser,
             interact_key: self.prefs.interact_key.clone(),
             interact_keeps_hand: self.prefs.interact_keeps_hand,
+            interact_taps: self.prefs.interact_taps,
             draw_key: self.prefs.draw_key.clone(),
             launch_at_login: self.prefs.launch_at_login,
             render_mode: self.prefs.render_mode.clone(),
@@ -1457,6 +1486,9 @@ impl App {
             SettingsChange::InteractKeepsHand(b) => {
                 self.prefs.interact_keeps_hand = b;
                 let _ = self.prefs.save();
+            }
+            SettingsChange::InteractTaps(b) => {
+                self.set_interact_taps(b);
             }
             SettingsChange::DrawKey(k) => {
                 self.prefs.draw_key = k;

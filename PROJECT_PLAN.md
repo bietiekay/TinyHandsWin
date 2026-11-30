@@ -1,7 +1,7 @@
 # Project plan — TinyHandsWin (native Windows port of TinyHand/macOS)
 
-Status: 2026-11-26 · v0.6.0 — `cargo check` clean, 59 unit tests,
-`--render-test` (37 style panels), `--e2e-test` (13/13) and
+Status: 2026-11-30 · v0.9.0 — `cargo check` clean, 62 unit tests,
+`--render-test` (37 style panels), `--e2e-test` (14/14) and
 `--capture-test` (5/5) all green; complete feature set of the
 reference (see section 3) plus the alternative capture mode with
 D3D11/Direct2D (see section 3, row 19, and section 7). v0.2 added the

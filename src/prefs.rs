@@ -59,6 +59,14 @@ pub struct Prefs {
     /// Keep the hand visible while the interact key is held
     /// (reference `interactKeepsHand`).
     pub interact_keeps_hand: bool,
+    /// Inverts the interact key's role (a Windows-port addition; the
+    /// reference has only the default behaviour). When true, a bare
+    /// click passes straight through to the window below (as if the
+    /// interact key were held) and holding the interact key makes the
+    /// hand tap instead. When false (default) the reference behaviour
+    /// applies: a bare click taps the hand and holding the interact key
+    /// makes the click pass through.
+    pub interact_taps: bool,
     /// Draw-key modifier that must be held for drags to draw ink:
     /// "shift" | "ctrl" | "win" | "none" (none = drawing disabled;
     /// v0.3: plain clicks stay default behaviour).
@@ -103,6 +111,7 @@ impl Default for Prefs {
             sound_laser: false,
             interact_key: styles::DEFAULT_INTERACT.to_string(),
             interact_keeps_hand: false,
+            interact_taps: false,
             draw_key: styles::DEFAULT_DRAW_KEY.to_string(),
             ink_choice: styles::INK_MATCH.to_string(),
             show_ink_button: true,
@@ -231,6 +240,7 @@ mod tests {
         assert!(!p.sound_laser);
         assert_eq!(p.interact_key, "alt");
         assert!(!p.interact_keeps_hand);
+        assert!(!p.interact_taps);
         assert_eq!(p.draw_key, "shift");
         assert_eq!(p.ink_choice, "match");
         assert!(p.show_ink_button);

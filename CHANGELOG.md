@@ -3,7 +3,24 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
-## v0.8.0
+## v0.9.0
+
+### New
+
+- **Interact-taps mode** (settings → Hotkeys → "Invert: click passes
+  through, hold key to tap"): inverts the interact key's role. With the
+  toggle on, a bare click passes straight through to the window below
+  (as if the interact key were held) and holding the interact key makes
+  the hand tap instead (the click is swallowed). With it off (default)
+  behaviour is byte-identical to v0.8.0. The row is only shown while the
+  interact key is enabled, and the hook's swallow decision flips via a
+  new `interact_taps` flag published in `HookShared`.
+
+### Testing
+
+- New E2E step 14 exercises the inverted click-through contract
+  (plain click leaks, interact-key click is swallowed); the gate is
+  now 14/14.
 
 ### Performance
 

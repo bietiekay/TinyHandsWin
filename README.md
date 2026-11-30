@@ -1,6 +1,6 @@
 # TinyHandsWin
 
-**Version 0.8.0** — the version comes from `version` in
+**Version 0.9.0** — the version comes from `version` in
 [`Cargo.toml`](Cargo.toml) (single source of truth) and is surfaced
 by the app via `CARGO_PKG_VERSION`: the About box in the settings,
 the tray tooltip and the start log line.
@@ -32,7 +32,7 @@ drawing behaviour and the same hotkeys, as a native Windows app
 |---|---|
 | **Tiny-Tap** | Click → the hand "taps" (press animation + tap sound); the click never reaches the app underneath |
 | **Drawing** | Hold **Shift** (the draw key, selectable in settings: Shift/Ctrl/Win/off) and drag → ink stroke (smooth, rounded ends, freeze + fade) — without a held draw key, normal clicks keep their default behaviour (tiny tap or passthrough); Ctrl+Alt+X or Clear wipes everything |
-| **Real click** | Alt (the interact key) + click → the click passes through, the hand hides, the system cursor is visible |
+| **Real click** | Default: Alt (the interact key) + click → the click passes through, the hand hides, the system cursor is visible; with "Interact taps" mode (v0.9) this is inverted: a bare click passes through and holding the interact key taps |
 | **Pointer on/off** | ⌃⌥H, tray icon (left click) or the tray menu (both work, the pointer on **or** off — v0.4: two tray-click fixes, see [docs/PORTING.md](docs/PORTING.md) §5) |
 | **System cursor** | While the pointer is active the system cursor is **hidden** (the hand is the pointer); the cursor reappears over taskbar/toolbar, while the interact key is held, and on deactivation (v0.4). Self-heal: if the app was force-killed while the cursor was hidden, the next start automatically restores the `ShowCursor` balance |
 | **Esc** | Clear the ink **and** turn the pointer off |
@@ -46,6 +46,7 @@ drawing behaviour and the same hotkeys, as a native Windows app
 | **Fade** | Strokes disappear after 3 s (0 = permanent, 6 s, 10 s selectable) |
 | **Tap sounds** | 6 sounds from the original app: thock, click, pop, wood, boop, squeak |
 | **Interact key** | Alt/Win/Ctrl (or off); "While holding, keep the hand" keeps the hand without the system cursor |
+| **Interact taps mode** (v0.9.0) | Optional invert (Settings → Hotkeys → "Invert: click passes through, hold key to tap"): a bare click passes through as a real click and holding the interact key makes the hand tap instead — the default behaviour is unchanged when it is off |
 | **Arm shadow** | Silhouette shadow under arm/hand ("Show shadow") |
 | **Capture mode** | Alternative renderer (Settings → Render mode, default GDI+): D3D11 + Direct2D with a flip swap chain; the fullscreen overlay shows a live-updated desktop capture as background and draws hand, laser and ink on top (CPU composition, single `DrawBitmap` per frame) — details in [docs/PORTING.md](docs/PORTING.md) §3 |
 | **Launch at login** | "Start TinyHands when I log in" — HKCU Run key, reconciled at app start |
@@ -70,12 +71,12 @@ path (up to 8 levels — dev trees) and then `<cwd>\assets`.
 ### Distribution
 
 Ready-made zips live in the repo root (latest:
-`TinyHandsWin-0.8.0-win64.zip`) with `TinyHandsWin.exe`,
+`TinyHandsWin-0.9.0-win64.zip`) with `TinyHandsWin.exe`,
 `assets/` (37 hand PNGs: the 36 built-ins + the discovered demo asset
 `hand_cat.png`, menubar icons, 6 tap sounds), `LICENSE` and `README.md`.
 Content: unzip and start `TinyHandsWin.exe` — `assets/` sits directly
 next to the EXE and the app finds it via the EXE path without further
-setup. The v0.8.0 distribution zip is produced at release time.
+setup. The v0.9.0 distribution zip is produced at release time.
 
 ## Usage
 
@@ -130,9 +131,9 @@ Windows mechanics differ; the most important documented deviations
 
 ```powershell
 cargo check                                   # must be clean
-cargo test                                    # 59 unit tests
+cargo test                                    # 62 unit tests
 target\release\tinyhands-win.exe --render-test out.png   # 37 style panels
-target\release\tinyhands-win.exe --e2e-test              # E2E (SendInput + catcher), 13/13
+target\release\tinyhands-win.exe --e2e-test              # E2E (SendInput + catcher), 14/14
 target\release\tinyhands-win.exe --capture-test          # capture mode (5 expectations), 5/5
 ```
 
