@@ -207,7 +207,7 @@ pub fn run(out_path: &str) -> i32 {
             laser,
             show_shadow: false,
         };
-        render::draw_frame(g, &frame, &mut cache);
+        render::draw_frame(g, &frame, &mut cache, &fb);
 
         // Marker centred on the target (all styles except the laser;
         // reference 0.95/0.8/0.1 @ 1 → 0xFFF2CC1A).

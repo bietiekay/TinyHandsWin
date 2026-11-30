@@ -1,4 +1,4 @@
-//! Per-frame overlay rendering — ink strokes, the arm (hand + rod from
+﻿//! Per-frame overlay rendering — ink strokes, the arm (hand + rod from
 //! one asset), and the laser dot.
 //!
 //! 1:1 with the reference `ArmView` layer tree (ink layer → arm group →
@@ -14,18 +14,12 @@
 //!   stroke with pen colour `((alpha·255) << 24) | color`, round
 //!   caps/joins.
 //! - **Arm** (only when the pointer is visible and pose, hand image
-//!   and hand metrics are all present): two
-//!   `draw_image_rect_rect_i` calls from the single asset — the rod
-//!   strip (source rows `[wrist, rod_end)`, destination stretched to
-//!   `width_pts × rod_len`) and the hand strip (source rows
-//!   `[hand_top, wrist)`, destination `width_pts × hand_pts` directly
-//!   above the rod), under the world transform
-//!   `translate(grip) · rotate(rotation) · translate(rod_shift)` in
-//!   arm-local coordinates where the rod axis is at x = 0, the grip is
-//!   at the origin, and up (toward the tip) is −y. The rotation is
-//!   applied in GDI+ degrees (`pose.rotation · 180/PI`); positive
-//!   angles rotate clockwise on screen, matching the screen-frame
-//!   pose math in `armview.rs`.
+//!   and hand metrics are all present): the rod + hand strips and the
+//!   3-pass shadow silhouette are composited **on the CPU** by
+//!   [`crate::armcomp::composite_arm`] directly into the frame DIB —
+//!   a bilinear resample of the decoded hand asset (cached per image
+//!   in [`rcache::RenderCache`]). Both render modes use this one code
+//!   path, so their arms are identical.
 //! - **Laser** (laser style, only when the pointer is visible): red
 //!   glow — 3 concentric passes at alpha ≈ 0.10/0.25/0.55 (bytes
 //!   0x1A/0x40/0x8C) in the laser red, radii `r·(2.2 + press)`,
@@ -36,32 +30,30 @@
 //! - **Arm shadow** (only with `show_shadow` and a visible arm,
 //!   reference `ArmView` CALayer shadow on the rod/hand layers): the
 //!   same rod+hand strips as black silhouettes, offset in screen space
-//!   by `(lift·0.6, +lift)` (reference y-up `(lift·0.6, −lift)`),
-//!   Gaussian blur radius `max(1, lift·0.35) + 5·press`, opacity
-//!   `0.26 + 0.02·press`. The blur is approximated by 3 silhouette
-//!   passes at 0 / ±0.5·radius along the shadow direction with
-//!   weights 4/2/2 (per-pass alpha = opacity·weight/8, the same
-//!   pattern as the laser glow), via a `GpImageAttributes` silhouette
-//!   colour matrix (R=G=B=0, A' = k·A). The shadow is drawn before the
-//!   arm strips, so the arm sits on top of it (reference layer order:
-//!   ink → shadow → arm → laser).
+//!   by `(lift·0.6, +lift)` (reference y-up `(lift·0.6, −lift)`), blur
+//!   radius `max(1, lift·0.35) + 5·press`, opacity `0.26 + 0.02·press`.
+//!   The Gaussian blur is approximated by 3 silhouette passes at
+//!   0 / ±0.5·radius along the shadow direction with weights 4/2/2
+//!   (per-pass alpha = opacity·weight/8, the same pattern as the laser
+//!   glow). The shadow is drawn before the arm strips, so the arm sits
+//!   on top of it (reference layer order: ink → shadow → arm → laser).
 //!
-//! Drawing goes through the `crate::gdiplus` wrappers (pens, paths,
-//! matrices, state save/restore, image attributes). GDI+ failures
-//! degrade gracefully: a failed sub-draw is skipped (the overlay keeps
-//! rendering the next frame).
+//! Ink and the laser are drawn with GDI+; the arm (the former cost
+//! centre — 8 HQB resamples per frame) is the CPU composite above.
+//! GDI+ failures degrade gracefully: a failed sub-draw is skipped (the
+//! overlay keeps rendering the next frame).
 //!
 //! Per-frame object churn is kept out of the hot path by the app-owned
-//! `rcache::RenderCache` (passed to every `draw_*` below): frozen ink
-//! strokes draw from cached `GpPath` pairs (the geometry never changes
-//! — only the fade alpha, a pen property), the stroke-shadow pen and
-//! the five laser brushes are cached constants, and the arm strips are
-//! resampled from a cached in-memory ARGB bitmap of the decoded asset
-//! instead of the file-backed image on every frame.
+//! `rcache::RenderCache`: frozen ink strokes draw from cached `GpPath`
+//! pairs (the geometry never changes — only the fade alpha, a pen
+//! property), the stroke-shadow pen and the five laser brushes are
+//! cached constants, and the arm is resampled from the cached decoded
+//! hand pixels.
 //!
 //! The `g` parameter is the raw `*mut GpGraphics` handle owned by the
 //! caller (overlay or render-test canvas); all wrappers take it by
-//! value (pointers are `Copy`).
+//! value (pointers are `Copy`). The frame DIB (`fb`) is passed along
+//! so the CPU arm composite can write straight into it.
 //!
 //! Profiling: with `TINYHANDS_PROFILE=1` in the environment, a
 //! per-stage average (ink / arm+shadow / laser) is logged every 25
@@ -71,12 +63,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::GdiPlus::{
-    GpGraphics, GpImage, InterpolationModeHighQualityBicubic, SmoothingModeAntiAlias,
-};
+use windows::Win32::Graphics::GdiPlus::{GpGraphics, SmoothingModeAntiAlias};
 
+use crate::armcomp;
 use crate::armview::{LASER_CORE_FRAC, LaserPose, Pose};
-use crate::gdiplus::{self, HandImage};
+use crate::gdiplus::{self, Framebuffer, HandImage};
 use crate::ink::{self, Ink};
 use crate::log;
 use crate::measure::HandMetrics;
@@ -113,7 +104,16 @@ pub struct FrameState<'a> {
 }
 
 /// Render one frame into `g` (device space, top-left origin).
-pub fn draw_frame(g: *mut GpGraphics, frame: &FrameState, cache: &mut rcache::RenderCache) {
+///
+/// `fb` is the frame buffer the graphics object targets: the arm
+/// composite writes straight into its DIB (the ink is GDI+-drawn into
+/// the same DIB before the CPU composite, the laser after it).
+pub fn draw_frame(
+    g: *mut GpGraphics,
+    frame: &FrameState,
+    cache: &mut rcache::RenderCache,
+    fb: &Framebuffer,
+) {
     let prof = profile_enabled();
     let t0 = if prof { Some(std::time::Instant::now()) } else { None };
     // Anti-aliasing for the ink paths and the laser discs (set once).
@@ -121,9 +121,12 @@ pub fn draw_frame(g: *mut GpGraphics, frame: &FrameState, cache: &mut rcache::Re
     // The ink layer is always rendered (the reference keeps the ink
     // sibling of the hidden arm group).
     let _ = draw_ink(g, frame, cache);
+    // Commit the ink to the DIB before the CPU arm composite reads it
+    // (same pattern as the capture mode's composite_ink).
+    let _ = gdiplus::flush_graphics(g);
     let t1 = if prof { Some(std::time::Instant::now()) } else { None };
     if !frame.pointer_hidden {
-        let _ = draw_arm(g, frame);
+        draw_arm(frame, cache, fb);
         let t2 = if prof { Some(std::time::Instant::now()) } else { None };
         let _ = draw_laser(g, frame, cache);
         report_profile(t0, t1, t2, t0.is_some().then_some(std::time::Instant::now()));
@@ -251,17 +254,20 @@ fn draw_stroke(
     r_main
 }
 
-/// The arm: rod strip + hand strip under
-/// `translate(grip) · rotate(rotation) · translate(rod_shift)`.
+/// The arm: the shadow silhouette passes, then the rod + hand strips,
+/// composited straight into the frame DIB by
+/// [`armcomp::composite_arm`] (the shared CPU path used by both
+/// render modes). The hand pixels are cached per asset in `cache`.
 fn draw_arm(
-    g: *mut GpGraphics,
     frame: &FrameState,
-) -> std::io::Result<()> {
+    cache: &mut rcache::RenderCache,
+    fb: &Framebuffer,
+) {
     let (Some(pose), Some(hand_image), Some(metrics)) =
         (frame.pose, frame.hand_image, frame.hand_metrics)
     else {
         // Diagnostic (once per process): a skipped arm is the usual
-        // cause of an "invisible hand" report.
+        // cause of an `invisible hand` report.
         static SKIP_LOGGED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if !SKIP_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -272,164 +278,31 @@ fn draw_arm(
                 frame.hand_metrics.is_some()
             ));
         }
-        return Ok(());
+        return;
     };
     let (iw, ih) = hand_image.size();
-    // Source rows from the measured (normalized) geometry.
-    let wrist_row = (metrics.wrist * ih as f32) as i32;
-    let rod_row = (metrics.rod_end * ih as f32) as i32;
-    let hand_top_row = (metrics.hand_top * ih as f32) as i32;
-    // The arm strips resample from the decoded file-backed image.
-    // (MEASURED: resampling from a cached in-memory scan0 ARGB bitmap
-    // of the same pixels shifted the rendered arm pixels by up to
-    // ~1.7% of panel area vs the file-backed path — GDI+ resamples
-    // differently depending on the image's internal representation.
-    // Reverted to keep the pixel output identical to v0.6.0.)
-    let image = hand_image.image();
-
-    // The wrapper translate/rotate calls PREPEND (see
-    // gdiplus::MATRIX_ORDER_PREPEND — the `windows` crate's
-    // `MatrixOrderPrepend` is swapped relative to the GDI+ ABI), so
-    // the call order (rod shift → rotation → grip) composes to
-    // translate(grip) · rotate · translate(rod_shift).
-    let m = gdiplus::create_matrix()?;
-    gdiplus::translate_matrix(m, pose.rod_shift, 0.0)?;
-    gdiplus::rotate_matrix(m, pose.rotation * 180.0 / std::f32::consts::PI)?;
-    gdiplus::translate_matrix(m, pose.grip.x, pose.grip.y)?;
-    let state = gdiplus::save_state(g)?;
-    gdiplus::set_world_transform(g, m)?;
-    gdiplus::set_interpolation_mode(g, InterpolationModeHighQualityBicubic)?;
-    // Arm shadow (reference CALayer shadow on the rod/hand layers):
-    // silhouette passes first, so the arm strips drawn below sit on
-    // top of the shadow.
-    if frame.show_shadow {
-        draw_arm_shadow(g, image, pose, iw as i32, wrist_row, rod_row, hand_top_row)?;
-    }
-    let half_w = (-pose.width_pts / 2.0) as i32;
-    // Rod strip: source rows [wrist, rod_end) stretched to
-    // width_pts × rod_len, the grip at the local origin.
-    if rod_row > wrist_row {
-        gdiplus::draw_image_rect_rect_i(
-            g,
-            image,
-            half_w,
-            (-pose.rod_len) as i32,
-            pose.width_pts as i32,
-            pose.rod_len as i32,
-            0,
-            wrist_row,
-            iw as i32,
-            rod_row - wrist_row,
-        )?;
-    }
-    // Hand strip: source rows [hand_top, wrist) directly above the
-    // rod (drawn after the rod so the hand sits on top, reference
-    // sublayer order).
-    if wrist_row > hand_top_row {
-        gdiplus::draw_image_rect_rect_i(
-            g,
-            image,
-            half_w,
-            (-pose.rod_len - pose.hand_pts) as i32,
-            pose.width_pts as i32,
-            pose.hand_pts as i32,
-            0,
-            hand_top_row,
-            iw as i32,
-            wrist_row - hand_top_row,
-        )?;
-    }
-    let _ = gdiplus::restore_state(g, state);
-    let _ = gdiplus::delete_matrix(m);
-    Ok(())
+    let Ok(pixels) = cache.hand_pixels(hand_image) else {
+        if !PIXELS_ERR_LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            log::log("arm pixel cache decode failed");
+        }
+        return;
+    };
+    let (fw, fh) = fb.size();
+    armcomp::composite_arm(
+        fb.bits(),
+        fw as u32,
+        fh as u32,
+        pixels,
+        iw,
+        ih,
+        &pose,
+        metrics,
+        frame.show_shadow,
+    );
 }
 
-/// The arm shadow (reference `ArmView` CALayer shadow): black
-/// silhouette copies of the rod+hand strips.
-///
-/// Reference spec (`ArmView.swift`): screen-frame offset
-/// `(lift·0.6, −lift)` in y-up → `(lift·0.6, +lift)` in our y-down
-/// screen frame (right + down on screen), blur radius
-/// `max(1, lift·0.35) + 5·press`, opacity `0.26 + 0.02·press`. The
-/// Gaussian blur is approximated by 3 silhouette passes at
-/// 0 / ±0.5·radius along the shadow direction with weights 4/2/2 —
-/// per-pass alpha is `opacity·weight/8`, which sums to the reference
-/// opacity (the same pattern as the laser glow passes).
-///
-/// All geometry is in arm-local coordinates under the caller's world
-/// transform (`translate(grip) · rotate(rotation) · translate(rod_shift)`);
-/// the screen-frame values are rotated back into local space with
-/// R(−θ) (θ = `pose.rotation`, GDI+ y-down convention: positive =
-/// clockwise).
-fn draw_arm_shadow(
-    g: *mut GpGraphics,
-    image: *mut GpImage,
-    pose: Pose,
-    iw: i32,
-    wrist_row: i32,
-    rod_row: i32,
-    hand_top_row: i32,
-) -> std::io::Result<()> {
-    let sx = pose.lift * 0.6;
-    let sy = pose.lift;
-    // Shadow direction (unit, screen frame); degenerate lift falls
-    // back to straight-down.
-    let len = (sx * sx + sy * sy).sqrt();
-    let (ux, uy) = if len > 0.0 { (sx / len, sy / len) } else { (0.0, 1.0) };
-    let th = pose.rotation;
-    // R(−θ) in the y-down frame maps a screen-frame vector into the
-    // arm-local frame (the world transform rotates local → screen).
-    let local_off_x = th.cos() * sx + th.sin() * sy;
-    let local_off_y = -th.sin() * sx + th.cos() * sy;
-    let dir_x = th.cos() * ux + th.sin() * uy;
-    let dir_y = -th.sin() * ux + th.cos() * uy;
-    let radius = 1.0_f32.max(pose.lift * 0.35) + 5.0 * pose.press;
-    let opacity = 0.26 + 0.02 * pose.press;
-    let half = radius * 0.5;
-    let half_w = (-pose.width_pts / 2.0) as i32;
-    let attrs = gdiplus::create_image_attributes()?;
-    // Passes: centre (weight 4), then ±0.5·radius along the shadow
-    // direction (weight 2 each).
-    for (weight, t) in [(4.0_f32, 0.0_f32), (2.0_f32, half), (2.0_f32, -half)] {
-        gdiplus::set_silhouette_color_matrix(attrs, opacity * weight / 8.0)?;
-        let ox = (local_off_x + dir_x * t) as i32;
-        let oy = (local_off_y + dir_y * t) as i32;
-        // Rod strip (same source rect as the arm's rod draw).
-        if rod_row > wrist_row {
-            gdiplus::draw_image_rect_rect_i_attributes(
-                g,
-                image,
-                attrs,
-                half_w + ox,
-                (-pose.rod_len) as i32 + oy,
-                pose.width_pts as i32,
-                pose.rod_len as i32,
-                0,
-                wrist_row,
-                iw,
-                rod_row - wrist_row,
-            )?;
-        }
-        // Hand strip (same source rect as the arm's hand draw).
-        if wrist_row > hand_top_row {
-            gdiplus::draw_image_rect_rect_i_attributes(
-                g,
-                image,
-                attrs,
-                half_w + ox,
-                (-pose.rod_len - pose.hand_pts) as i32 + oy,
-                pose.width_pts as i32,
-                pose.hand_pts as i32,
-                0,
-                hand_top_row,
-                iw,
-                wrist_row - hand_top_row,
-            )?;
-        }
-    }
-    gdiplus::delete_image_attributes(attrs);
-    Ok(())
-}
+static PIXELS_ERR_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The laser dot: glow passes (outer → inner), solid disc, core.
 /// The five brushes are cached constants (`cache.laser_brushes`).

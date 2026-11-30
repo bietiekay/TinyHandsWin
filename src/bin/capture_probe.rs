@@ -448,7 +448,7 @@ fn handflow_test(out: &str, asset: &str, no_shadow: bool) {
             std::process::exit(1);
         }
     };
-    render::draw_frame(g_a, &frame_a, &mut cache);
+    render::draw_frame(g_a, &frame_a, &mut cache, &fb_a);
     let _ = gdiplus::finish_graphics(g_a, fb_a.dc());
     println!("A: draw_frame(poseA) -> {} opaque px", count_opaque(&fb_a));
 
@@ -478,7 +478,7 @@ fn handflow_test(out: &str, asset: &str, no_shadow: bool) {
             std::process::exit(1);
         }
     };
-    render::draw_frame(g_b, &frame_b, &mut cache);
+    render::draw_frame(g_b, &frame_b, &mut cache, &fb_b);
     let _ = gdiplus::finish_graphics(g_b, fb_b.dc());
     println!("B: draw_frame(poseB) -> {} opaque px", count_opaque(&fb_b));
 

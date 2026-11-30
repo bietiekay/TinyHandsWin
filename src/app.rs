@@ -247,7 +247,7 @@ impl Renderer {
     /// entries.
     fn render(&mut self, frame: &FrameState, cache: &mut RenderCache) -> io::Result<()> {
         match self {
-            Renderer::Gdi(o) => o.render_frame(|g| render::draw_frame(g, frame, cache)),
+            Renderer::Gdi(o) => o.render_frame(|g, fb| render::draw_frame(g, frame, cache, fb)),
             Renderer::Capture(c) => c.render_frame(frame, cache),
         }
     }

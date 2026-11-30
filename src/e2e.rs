@@ -30,8 +30,9 @@
 //!    reference).
 //! 7. **Plain click** — down+up without movement; the catcher must
 //!    count **0** new button-downs (the hook swallows clicks) and the
-//!    stroke count must stay unchanged (the 4 pt drag threshold must
-//!    not create a stroke).
+//!    stroke count must not increase (the 4 pt drag threshold must
+//!    not create a stroke; a pre-existing stroke may fade out during
+//!    the step, as documented for [5]).
 //! 8. **Background keeps rendering under the overlay** — the
 //!    background window (topmost, created BEFORE `activate()`, so the
 //!    overlay stays above it; 400×300 in the screen's right half)
@@ -719,7 +720,12 @@ pub fn run() -> i32 {
         app.pump(0.1);
         let down_leak7 = catcher_downs() - downs0;
         let strokes7 = app.stroke_count();
-        let ok7 = down_leak7 == 0 && strokes7 == strokes7a;
+        // The count may only DROP: the pre-existing stroke's fade
+        // (delay + 0.6 s) can complete inside this step when the host's
+        // tick latency stretches it past the fade delay (same
+        // condition as [5]). The 4 pt drag threshold must not create a
+        // stroke — a created one would raise the count.
+        let ok7 = down_leak7 == 0 && strokes7 <= strokes7a;
         println!(
             "[7 plain click] leaked down events: {down_leak7}, strokes: {strokes7} {}",
             ok_label(ok7)

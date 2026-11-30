@@ -178,15 +178,15 @@ impl Overlay {
         Ok(())
     }
 
-    /// Start a transparent frame, run `draw` on the raw `*mut
-    /// GpGraphics` bound to the frame buffer, finish the graphics, and
-    /// present via `UpdateLayeredWindow`. `draw` receives the graphics
-    /// in device space: pixel (0,0) = top-left of the covered screen
-    /// rect.
-    pub fn render_frame(&mut self, mut draw: impl FnMut(*mut GpGraphics)) -> io::Result<()> {
+    /// Start a transparent frame, run `draw` (which gets the raw
+    /// `*mut GpGraphics` and the frame DIB so it can mix GDI+ draws with
+    /// CPU compositing), finish the graphics, and present via
+    /// `UpdateLayeredWindow`. `draw` receives the graphics in device
+    /// space: pixel (0,0) = top-left of the covered screen rect.
+    pub fn render_frame(&mut self, mut draw: impl FnMut(*mut GpGraphics, &Framebuffer)) -> io::Result<()> {
         self.fb.clear();
         let g = self.persistent.graphics()?;
-        draw(g);
+        draw(g, &self.fb);
         gdiplus::flush_graphics(g)?;
         // Present with per-pixel alpha: the destination point is in
         // SCREEN coordinates (it positions the window). The source DC is
@@ -223,6 +223,7 @@ impl Overlay {
                 ULW_ALPHA,
             )
         };
+
         if let Err(e) = presented {
             // Diagnostic: compare the window's actual rect to the DIB
             // size at the moment of failure (a mismatch is the usual

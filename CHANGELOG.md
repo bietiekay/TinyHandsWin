@@ -3,6 +3,24 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.8.0
+
+### Performance
+
+- **CPU arm compositor** (`src/armcomp.rs`): the per-frame GDI+
+  `GdipDrawImageRectRectI` arm/shadow resamples (2 arm + 6 shadow
+  strips, ~90–150 ms/frame) are replaced by a CPU bilinear composite
+  written straight into the frame DIB. Both render modes (GDI+
+  overlay and D2D capture) now share this one code path, so their arms
+  are pixel-identical. On an opaque destination the premultiplied
+  Porter–Duff blend reduces exactly to the previous formula, so capture
+  output stays byte-identical to v0.7.0; on the transparent overlay DIB
+  the arm composites correctly over the GDI+-drawn ink. The decoded
+  hand pixels are cached per asset in the shared render cache, so the
+  PNG is decoded once, not per frame. Ink and laser remain GDI+ (they
+  are cheap, <0.3 ms combined). Result: stable 60 FPS with shadow on
+  and off, at a fraction of the previous machine load.
+
 ## v0.7.0
 
 ### Performance

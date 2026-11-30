@@ -140,6 +140,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::armcomp::{self, clamp_u8};
 use crate::armview::{LASER_CORE_FRAC, LaserPose, Pose};
 use crate::gdiplus::{self, PersistentGraphics};
 use crate::log;
@@ -260,9 +261,6 @@ pub struct CaptureOverlay {
     /// hidden state (the probes no longer show our content) and when a
     /// presented frame has become visible (the probes show our content).
     last_presented_probes: Vec<(i32, i32, [u8; 3])>,
-    /// The hand pixels as premultiplied `0xAARRGGBB`, cached per asset
-    /// (keyed by the `GpImage` pointer) for the CPU strip compositing.
-    hand_px_cache: Option<(u64, Vec<u32>)>,
     /// The D2D bitmap of the last presented composite (a copy of the
     /// work DIB at composite time). When the next frame's composite
     /// would be byte-identical (no background recapture, no
@@ -643,7 +641,6 @@ impl CaptureOverlay {
             clean_pitch,
             last_bg_refresh: 0.0,
             last_presented_probes: Vec::new(),
-            hand_px_cache: None,
             last_bitmap: None,
             last_sig: None,
             present_err_logged: false,
@@ -834,7 +831,7 @@ impl CaptureOverlay {
         // single `DrawBitmap` below — see render_frame.
         self.composite_ink(frame, cache);
         if !frame.pointer_hidden {
-            self.composite_arm(frame);
+            self.composite_arm(frame, cache);
             composite_laser_dib(
                 self.bg_bits as *mut u8,
                 self.frame.w as u32,
@@ -929,97 +926,33 @@ impl CaptureOverlay {
     /// pixel and the hand pixels (premultiplied ARGB, cached per asset)
     /// are bilinearly sampled — the CPU equivalent of the D2D
     /// `DrawBitmap` + `perspectivetransform` path.
-    fn composite_arm(&mut self, frame: &FrameState) {
+    fn composite_arm(&mut self, frame: &FrameState, cache: &mut rcache::RenderCache) {
         let (Some(pose), Some(hand_image), Some(metrics)) =
             (frame.pose, frame.hand_image, frame.hand_metrics)
         else {
             return;
         };
         let (iw, ih) = hand_image.size();
-        // The hand pixels, cached per asset (keyed by the `GpImage`
-        // pointer, same key the D2D path used).
-        let key = hand_image.image() as usize as u64;
-        let pixels: &[u32] = {
-            if self.hand_px_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-                match hand_image.argb_pixels() {
-                    Ok(px) => self.hand_px_cache = Some((key, px)),
-                    Err(e) => {
-                        if !self.present_err_logged {
-                            log::log(&format!("capture hand pixels failed: {e}"));
-                            self.present_err_logged = true;
-                        }
-                        return;
-                    }
-                }
+        // Hand pixels cached per asset in the shared render cache (keyed
+        // by the `GpImage` pointer) — decoded once per asset.
+        let Ok(pixels) = cache.hand_pixels(hand_image) else {
+            if !self.present_err_logged {
+                log::log("capture hand pixels failed");
+                self.present_err_logged = true;
             }
-            &self.hand_px_cache.as_ref().expect("hand pixels just cached").1
+            return;
         };
-        // Source rows from the measured (normalized) geometry.
-        let wrist_row = (metrics.wrist * ih as f32) as i32;
-        let rod_row = (metrics.rod_end * ih as f32) as i32;
-        let hand_top_row = (metrics.hand_top * ih as f32) as i32;
-        let c = pose.rotation.cos();
-        let s = pose.rotation.sin();
-        // Pose matrix: rotate about the grip, the rod axis shifted by
-        // `rod_shift` (matches render.rs translate(grip)·rotate·translate
-        // (rod_shift) composition in the y-down screen frame).
-        let base_m31 = pose.grip.x + c * pose.rod_shift;
-        let base_m32 = pose.grip.y + s * pose.rod_shift;
-        let half_w = -pose.width_pts / 2.0;
-        let rod_dst = (half_w, -pose.rod_len, -half_w, 0.0);
-        let rod_src = (0.0, wrist_row as f32, iw as f32, rod_row as f32);
-        let hand_dst = (
-            half_w,
-            -pose.rod_len - pose.hand_pts,
-            -half_w,
-            -pose.rod_len,
+        armcomp::composite_arm(
+            self.bg_bits as *mut u8,
+            self.frame.w as u32,
+            self.frame.h as u32,
+            pixels,
+            iw,
+            ih,
+            &pose,
+            metrics,
+            frame.show_shadow,
         );
-        let hand_src = (0.0, hand_top_row as f32, iw as f32, wrist_row as f32);
-        let dib = self.bg_bits as *mut u8;
-        let (fw, fh) = (self.frame.w as u32, self.frame.h as u32);
-        // Arm shadow (silhouette passes) first, so the arm strips sit
-        // on top: 3 passes (centre weight 4, ±0.5·radius weight 2
-        // each) along the screen-frame shadow direction (lift·0.6,
-        // lift), per-pass opacity `opacity·weight/8` (render.rs).
-        if frame.show_shadow {
-            let sx = pose.lift * 0.6;
-            let sy = pose.lift;
-            let len = (sx * sx + sy * sy).sqrt();
-            let (ux, uy) = if len > 0.0 { (sx / len, sy / len) } else { (0.0, 1.0) };
-            let radius = 1.0_f32.max(pose.lift * 0.35) + 5.0 * pose.press;
-            let opacity = 0.26 + 0.02 * pose.press;
-            let half = radius * 0.5;
-            for (weight, t) in [(4.0_f32, 0.0_f32), (2.0_f32, half), (2.0_f32, -half)] {
-                let m31 = base_m31 + sx + t * ux;
-                let m32 = base_m32 + sy + t * uy;
-                let pass_opacity = opacity * weight / 8.0;
-                if rod_row > wrist_row {
-                    composite_strip(
-                        dib, fw, fh, pixels, iw, ih, c, s, m31, m32,
-                        rod_dst, rod_src, pass_opacity, true,
-                    );
-                }
-                if wrist_row > hand_top_row {
-                    composite_strip(
-                        dib, fw, fh, pixels, iw, ih, c, s, m31, m32,
-                        hand_dst, hand_src, pass_opacity, true,
-                    );
-                }
-            }
-        }
-        // The arm itself (premultiplied hand pixels, full opacity).
-        if rod_row > wrist_row {
-            composite_strip(
-                dib, fw, fh, pixels, iw, ih, c, s, base_m31, base_m32,
-                rod_dst, rod_src, 1.0, false,
-            );
-        }
-        if wrist_row > hand_top_row {
-            composite_strip(
-                dib, fw, fh, pixels, iw, ih, c, s, base_m31, base_m32,
-                hand_dst, hand_src, 1.0, false,
-            );
-        }
     }
 
     /// Render one frame into the flip swap chain: background capture →
@@ -1383,126 +1316,7 @@ static CAP_FRAME_COUNT: std::sync::atomic::AtomicU64 =
 static CAP_BG_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CAP_PRESENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// One arm strip, inverse-mapped into the DIB: for every screen pixel
-/// inside the pose-transformed destination box, the pose is inverted
-/// (rotate −θ, un-translate), the local point mapped to the source
-/// strip, the (premultiplied) hand pixels bilinearly sampled and
-/// alpha-blended into the opaque BGRX destination. `silhouette` uses
-/// only the source alpha (RGB = black) for the shadow passes;
-/// `opacity` scales the source alpha (the D2D `DrawBitmap` opacity
-/// argument).
-fn composite_strip(
-    dib: *mut u8,
-    fw: u32,
-    fh: u32,
-    pixels: &[u32],
-    iw: u32,
-    ih: u32,
-    c: f32,
-    s: f32,
-    m31: f32,
-    m32: f32,
-    dst: (f32, f32, f32, f32),
-    src: (f32, f32, f32, f32),
-    opacity: f32,
-    silhouette: bool,
-) {
-    // Screen-space bounding box of the transformed destination rect.
-    let mut minx = f32::MAX;
-    let mut miny = f32::MAX;
-    let mut maxx = f32::MIN;
-    let mut maxy = f32::MIN;
-    for &(x, y) in &[(dst.0, dst.1), (dst.2, dst.1), (dst.2, dst.3), (dst.0, dst.3)] {
-        let px = c * x - s * y + m31;
-        let py = s * x + c * y + m32;
-        if px < minx {
-            minx = px;
-        }
-        if px > maxx {
-            maxx = px;
-        }
-        if py < miny {
-            miny = py;
-        }
-        if py > maxy {
-            maxy = py;
-        }
-    }
-    let x0 = minx.floor() as i32;
-    let x1 = maxx.ceil() as i32;
-    let y0 = miny.floor() as i32;
-    let y1 = maxy.ceil() as i32;
-    if x1 <= x0 || y1 <= y0 {
-        return;
-    }
-    let dw = dst.2 - dst.0;
-    let dh = dst.3 - dst.1;
-    unsafe {
-        for sy in y0.max(0)..y1.min(fh as i32) {
-            for sx in x0.max(0)..x1.min(fw as i32) {
-                let px = sx as f32 + 0.5;
-                let py = sy as f32 + 0.5;
-                let dx = px - m31;
-                let dy = py - m32;
-                let lx = c * dx + s * dy;
-                let ly = -s * dx + c * dy;
-                if lx < dst.0 || lx >= dst.2 || ly < dst.1 || ly >= dst.3 {
-                    continue;
-                }
-                let u = src.0 + (lx - dst.0) / dw * (src.2 - src.0);
-                let v = src.1 + (ly - dst.1) / dh * (src.3 - src.1);
-                let (a, r, g, b) = sample_premult(pixels, iw, ih, u, v);
-                let a = a * opacity;
-                if a <= 0.004 {
-                    continue;
-                }
-                let (sr, sg, sb) = if silhouette { (0.0, 0.0, 0.0) } else { (r, g, b) };
-                let idx = ((sy as usize) * (fw as usize) + sx as usize) * 4;
-                let ob = (*dib.add(idx) as f32) * (1.0 - a) + sb * 255.0;
-                let og = (*dib.add(idx + 1) as f32) * (1.0 - a) + sg * 255.0;
-                let orr = (*dib.add(idx + 2) as f32) * (1.0 - a) + sr * 255.0;
-                *dib.add(idx) = clamp_u8(ob);
-                *dib.add(idx + 1) = clamp_u8(og);
-                *dib.add(idx + 2) = clamp_u8(orr);
-                *dib.add(idx + 3) = 255;
-            }
-        }
-    }
-}
 
-/// Bilinear sample of the premultiplied hand pixels at (u, v)
-/// (bitmap coordinates, row 0 = top). Returns (a, r, g, b) with all
-/// channels premultiplied (0..=1).
-fn sample_premult(
-    pixels: &[u32],
-    iw: u32,
-    ih: u32,
-    u: f32,
-    v: f32,
-) -> (f32, f32, f32, f32) {
-    let x0 = u.floor() as i32;
-    let y0 = v.floor() as i32;
-    let fx = u - x0 as f32;
-    let fy = v - y0 as f32;
-    let at = |x: i32, y: i32| {
-        let x = x.clamp(0, iw as i32 - 1);
-        let y = y.clamp(0, ih as i32 - 1);
-        pixels[(y as usize) * (iw as usize) + x as usize]
-    };
-    let p00 = at(x0, y0);
-    let p10 = at(x0 + 1, y0);
-    let p01 = at(x0, y0 + 1);
-    let p11 = at(x0 + 1, y0 + 1);
-    let mut out = [0.0_f32; 4];
-    for k in 0..4 {
-        let sh = 24 - 8 * k;
-        let ch = |p: u32| ((p >> sh) & 0xFF) as f32;
-        let top = ch(p00) * (1.0 - fx) + ch(p10) * fx;
-        let bot = ch(p01) * (1.0 - fx) + ch(p11) * fx;
-        out[k] = (top * (1.0 - fy) + bot * fy) / 255.0;
-    }
-    (out[0], out[1], out[2], out[3])
-}
 
 /// The laser dot composited into the DIB: glow passes (outer →
 /// inner), solid disc, core — the CPU equivalent of the D2D
@@ -1573,16 +1387,5 @@ fn composite_disc(
                 *dib.add(idx + 3) = 255;
             }
         }
-    }
-}
-
-/// Round-and-clamp an f32 into a u8.
-fn clamp_u8(v: f32) -> u8 {
-    if v <= 0.0 {
-        0
-    } else if v >= 255.0 {
-        255
-    } else {
-        v.round() as u8
     }
 }

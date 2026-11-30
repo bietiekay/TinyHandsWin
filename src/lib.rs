@@ -16,6 +16,8 @@
 //! - [`ink`] (`Ink.swift`) — strokes, smoothing, fade
 //! - [`armview`] (`ArmView.swift`) — grip/rod/press pose math
 //! - [`gdiplus`] (`NSImage` pipeline) — GDI+ init, image loading
+//! - [`armcomp`] — the CPU arm/shadow compositor shared by both
+//!   render modes (replaces the slow per-frame GDI+ strip resamples)
 //! - [`overlay`] (`OverlayWindow`) — layered transparent topmost window
 //! - [`render`] (`ArmView` layer tree) — per-frame drawing
 //! - [`toolbar`] (`Toolbar.swift`) — auto-hiding bottom toolbar
@@ -33,6 +35,7 @@
 //! - [`render_test`] (`RenderTest.swift`) — `--render-test` harness
 
 pub mod app;
+pub mod armcomp;
 pub mod armview;
 pub mod capture;
 pub mod capture_test;

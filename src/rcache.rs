@@ -19,11 +19,12 @@
 //! set) or in `Drop` (process exit / renderer teardown), both while
 //! GDI+ is still running.
 //!
-//! Note: hand assets are deliberately NOT cached as in-memory
-//! bitmaps — `GdipDrawImageRectRectI` resamples a scan0 bitmap
-//! measurably differently from the file-backed `GpImage`, so the
-//! arm strips keep drawing from the file-backed image (pixel output
-//! stays identical to the pre-cache build).
+//! The decoded hand pixels (premultiplied `0xAARRGGBB`) are cached per
+//! asset image so the CPU arm compositor ([`crate::armcomp`]) resamples
+//! from a stable in-memory buffer instead of re-locking the GDI+ image
+//! every frame. (GDI+ no longer resamples the arm strips — it used to,
+//! which is why an earlier version deliberately kept the file-backed
+//! image; the shared CPU compositor replaced that path.)
 
 use windows::Win32::Graphics::GdiPlus::{GpPen, GpPath, GpSolidFill};
 
@@ -113,6 +114,10 @@ pub struct RenderCache {
     strokes: Vec<StrokeEntry>,
     shadow_pen: Option<(f32, *mut GpPen)>,
     laser: Option<LaserBrushes>,
+    /// Decoded hand pixels (premultiplied ARGB) keyed by the
+    /// `GpImage` pointer of the owning [`HandImage`] (one entry; a
+    /// style switch replaces it).
+    hand_px: Option<(u64, Vec<u32>)>,
 }
 
 impl RenderCache {
@@ -122,7 +127,21 @@ impl RenderCache {
             strokes: Vec::new(),
             shadow_pen: None,
             laser: None,
+            hand_px: None,
         }
+    }
+
+    /// The decoded hand pixels (premultiplied `0xAARRGGBB`, row-major)
+    /// for `img`, cached per asset. The `GpImage` pointer is stable for
+    /// the lifetime of the asset, so the decode
+    /// (`GdipBitmapLockBits`) runs once per asset, not per frame.
+    pub fn hand_pixels(&mut self, img: &gdiplus::HandImage) -> std::io::Result<&[u32]> {
+        let key = img.image() as usize as u64;
+        if self.hand_px.as_ref().is_none_or(|(k, _)| *k != key) {
+            let px = img.argb_pixels()?;
+            self.hand_px = Some((key, px));
+        }
+        Ok(&self.hand_px.as_ref().expect("just cached").1)
     }
 
     /// The key for a frozen stroke.

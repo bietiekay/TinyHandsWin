@@ -180,6 +180,25 @@ impl Framebuffer {
         (self.w, self.h)
     }
 
+    /// Width in pixels.
+    pub fn width(&self) -> i32 {
+        self.w
+    }
+
+    /// Height in pixels.
+    pub fn height(&self) -> i32 {
+        self.h
+    }
+
+    /// Raw 32bpp BGRA DIB pointer (top-down, stride = width * 4 bytes).
+    ///
+    /// The pointer is valid for the lifetime of this frame buffer; write
+    /// directly to it (e.g. the CPU arm compositor) or pass it to
+    /// `GdipCreateHBITMAPFromBitmap` / a `scan0` view.
+    pub fn bits(&self) -> *mut u8 {
+        self.bits as *mut u8
+    }
+
     /// The DIB handle (for `UpdateLayeredWindow` source DCs, toolbar
     /// bitmaps, ...).
     pub fn hbitmap(&self) -> HBITMAP {
