@@ -455,14 +455,21 @@ impl HandImage {
         Ok(alpha)
     }
 
-    /// Every pixel as `0xAARRGGBB` (premultiplied, GDI+ convention),
+    /// Every pixel as `0xAARRGGBB` (**premultiplied**, GDI+ convention),
     /// row-major, row 0 = top of the image, `w*h` entries.
     ///
-    /// Read straight from the decoded image via
-    /// `GdipBitmapLockBits` into a 32bppARGB lock buffer (GDI+
-    /// converts any source format on the fly) — no re-rendering, so
-    /// the values are exactly what the decoder produced (1:1 with
-    /// the reference's `CGContext` premultipliedLast pixel read).
+    /// Read from the decoded image via `GdipBitmapLockBits` into a
+    /// 32bppARGB lock buffer (GDI+ converts any source format on the
+    /// fly) — no re-rendering. `GdipBitmapLockBits` yields **straight**
+    /// (un-premultiplied) ARGB, so every semi-transparent pixel is
+    /// premultiplied once here ([`premultiply_pixels`]) to fulfil this
+    /// contract. Without that step the hand PNGs' anti-aliased
+    /// edge pixels (low alpha, bright RGB — the assets are
+    /// anti-aliased against a white background) feed the
+    /// premultiplied-over compositor (`armcomp`) at up to full
+    /// brightness, which renders as a hard white fringe around the
+    /// hand. One-time cost per asset load (results are cached in
+    /// `rcache::RenderCache::hand_pixels`), zero per-frame cost.
     pub fn argb_pixels(&self) -> std::io::Result<Vec<u32>> {
         let bmp = self.img as *mut GpBitmap;
         let rect = GdiPlusRect {
@@ -493,6 +500,7 @@ impl HandImage {
             }
         }
         check_status(unsafe { GdipBitmapUnlockBits(bmp, ptr::addr_of_mut!(data)) })?;
+        premultiply_pixels(&mut out);
         Ok(out)
     }
 
@@ -561,6 +569,32 @@ impl HandImage {
 impl Drop for HandImage {
     fn drop(&mut self) {
         dispose_image(self.img);
+    }
+}
+
+/// Premultiply straight (un-premultiplied) ARGB pixels in place, per
+/// channel with rounding: `c_pm = round(c * A / 255)`.
+///
+/// `GdipBitmapLockBits` returns straight values (probed via
+/// `src/bin/handprobe2.rs`: `assets/hand_glove.png`, row y=384, x=412 →
+/// A=1, R=G=B=255, i.e. not premultiplied), while every consumer of
+/// [`HandImage::argb_pixels`] — the `armcomp` compositor and
+/// `custom_hands::pick_ink` — expects the premultiplied convention
+/// (`c <= A`). Fully transparent (A=0) and fully opaque (A=255)
+/// pixels pass through unchanged; the result is always a valid
+/// premultiplied pixel.
+fn premultiply_pixels(pixels: &mut [u32]) {
+    for p in pixels.iter_mut() {
+        let v = *p;
+        let a = (v >> 24) & 0xFF;
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let scale = |c: u32| (c * a + 127) / 255;
+        *p = (a << 24)
+            | (scale((v >> 16) & 0xFF) << 16)
+            | (scale((v >> 8) & 0xFF) << 8)
+            | scale(v & 0xFF);
     }
 }
 
@@ -1160,5 +1194,48 @@ mod tests {
         super::fill_ellipse(g, fill, 2.0, 2.0, 4.0, 4.0).unwrap();
         super::delete_solid_fill(fill).unwrap();
         super::finish_graphics(g, fb.dc()).unwrap();
+    }
+
+    /// Straight → premultiplied conversion (the white-fringe fix):
+    /// semi-transparent edge pixels must shed their bright RGB to the
+    /// alpha-weighted contribution; opaque/transparent pass through.
+    /// Values mirror the probe output for `assets/hand_glove.png`.
+    #[test]
+    fn premultiply_pixels_converts_straight_to_premultiplied() {
+        let mut px = vec![
+            0xFF804020, // opaque, unchanged
+            0x00FFFFFF, // transparent, unchanged
+            0x01FFFFFF, // A=1 white edge → 1 per channel (was injecting full white)
+            0x02BFBFBF, // A=2, RGB=191 → 1 per channel
+            0x80FFFFFF, // A=128, white → 0x80 per channel
+            0x57900098, // A=87, R=144 B=152 → R=49, B=52
+        ];
+        super::premultiply_pixels(&mut px);
+        assert_eq!(px[0], 0xFF804020);
+        assert_eq!(px[1], 0x00FFFFFF);
+        assert_eq!(px[2], 0x01010101);
+        assert_eq!(px[3], 0x02010101);
+        assert_eq!(px[4], 0x80808080);
+        assert_eq!(px[5], 0x57310034);
+    }
+
+    /// The result is always a valid premultiplied pixel (each colour
+    /// channel ≤ alpha) — the invariant the compositor's over-blend
+    /// relies on.
+    #[test]
+    fn premultiply_pixels_keeps_premultiplied_invariant() {
+        let mut px = Vec::new();
+        for a in 1..255u32 {
+            for &c in &[0u32, 1, 42, 128, 254, 255] {
+                px.push((a << 24) | (c << 16) | (c << 8) | c);
+            }
+        }
+        super::premultiply_pixels(&mut px);
+        for &p in &px {
+            let a = (p >> 24) & 0xFF;
+            assert!((p >> 16) & 0xFF <= a, "R > A for {p:#010x}");
+            assert!((p >> 8) & 0xFF <= a, "G > A for {p:#010x}");
+            assert!(p & 0xFF <= a, "B > A for {p:#010x}");
+        }
     }
 }

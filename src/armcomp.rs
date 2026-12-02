@@ -339,4 +339,46 @@ mod tests {
         // Uncovered stays fully transparent.
         assert_eq!(px(0, 0), [0, 0, 0, 0]);
     }
+
+    /// Regression (white-fringe fix, v0.10.0): a nearly-transparent
+    /// white-fringe pixel as produced by the fixed
+    /// `HandImage::argb_pixels` (A=4, premultiplied RGB=4) must not
+    /// inject a visible white ring over a dark background. Before the
+    /// fix the same PNG byte (A=4, straight R=G=B=255) fed this same
+    /// compositor and brightened the edge by ~100 per channel.
+    #[test]
+    fn white_fringe_pixel_is_invisible() {
+        // Source 4×4: one fringe pixel (A=4, premult RGB=4) at (1,0),
+        // the rest fully transparent. With this pose the hand strip
+        // samples source rows 0–1 into screen rows 6–7, cols 7–8, so
+        // the fringe lands on screen pixel (7,6) with a 0.5 bilinear
+        // weight (u=1.0, v=0.5).
+        let pixels: Vec<u32> = vec![0x00000000, 0x04040404, 0x00000000, 0x00000000,
+                                    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+                                    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+                                    0x00000000, 0x00000000, 0x00000000, 0x00000000];
+        let mut dib = vec![0u8; 16 * 16 * 4]; // fully transparent dst
+        let metrics = HandMetrics {
+            w: 4, h: 4,
+            hand_top: 0.0, tip: 0.0, wrist: 0.5, rod_end: 1.0,
+            tip_x: 0.5, rod_x: 0.5, hand_min_x: 0.0, hand_max_x: 1.0, aspect: 1.0,
+        };
+        let pose = Pose {
+            grip: Pt::new(8.0, 10.0), rotation: 0.0, rod_len: 2.0, hand_pts: 2.0,
+            width_pts: 2.0, press: 0.0, lift: 0.0, tip_off_x: 0.0,
+            hand_tip_pts: 2.0, rod_shift: 0.0,
+        };
+        composite_arm(dib.as_mut_ptr(), 16, 16, &pixels, 4, 4, &pose, &metrics, false);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 16 + x) * 4;
+            [dib[i], dib[i + 1], dib[i + 2], dib[i + 3]]
+        };
+        // Weighted contribution: alpha 4·0.5/255 → 2, colour 4·0.5 → 2.
+        assert_eq!(px(7, 6), [2, 2, 2, 2], "fringe lands faintly, not white");
+        // Neighbours stay at zero; a straight-value regression (RGB=255)
+        // would give ~127 per channel.
+        assert_eq!(px(8, 6), [0, 0, 0, 0]);
+        assert_eq!(px(7, 7), [0, 0, 0, 0]);
+        assert_eq!(px(0, 0), [0, 0, 0, 0], "uncovered untouched");
+    }
 }

@@ -3,6 +3,53 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.10.0
+
+### Fixed
+
+- **White border / fringe around the hand** (reported issue, e.g.
+  "Cursor Glove"): the hand PNGs are anti-aliased against a white
+  background, so their edge pixels are nearly transparent with bright
+  (whitish) RGB. The CPU arm compositor
+  (`armcomp::composite_arm`) blends with the premultiplied Porter–Duff
+  "over" formula and expects premultiplied pixels — but
+  `GdipBitmapLockBits` returns **straight** (non-premultiplied) ARGB
+  (probed: `assets/hand_glove.png`, row y=384, x=412 → A=1, R=G=B=255).
+  Fed straight, every semi-transparent edge pixel injected up to its
+  full RGB into the frame, rendering as a hard white ring around the
+  hand. `HandImage::argb_pixels()` now premultiplies the lock buffer
+  once per asset load (`c_pm = round(c · A / 255)` per channel,
+  opaque/transparent pixels pass through) — the documented
+  "premultiplied, GDI+ convention" contract is now actually true, with
+  zero per-frame cost (the pixels are cached in
+  `rcache::RenderCache::hand_pixels`). This also makes
+  `custom_hands::pick_ink` (which divides RGB by alpha) correct for
+  semi-opaque pixels. Verified with unit tests (conversion + the
+  `c ≤ A` invariant + a compositor regression test) and the
+  `handprobe2` dev probe against the real asset.
+
+### Added
+
+- **Hand-only preview in the hand-selection UI** (requested: "nur der
+  Hand selbst" — no rod/stick): the style combo (Settings → Pointer)
+  and the pin listbox (Settings → Toolbar, "In your toolbar") are now
+  owner-drawn (`CBS_OWNERDRAWFIXED` / `LBS_OWNERDRAWFIXED`, 32 px rows).
+  Each row shows a 24 px hand-only thumbnail (the existing
+  `HandImage::thumbnail` crop, rod excluded — same crop as the
+  toolbar buttons) next to the title; the laser row shows the red dot.
+  Thumbnails are loaded lazily per style (one PNG decode + metrics +
+  crop, cached for the app's lifetime) and drawn with the
+  selection-aware system colours (`COLOR_HILIGHT` /
+  `COLOR_HILIGHTTEXT`). No other layout or geometry changed; the
+  existing dropdown positioning / wheel logic works on the fixed row
+  height as-is.
+
+### Development
+
+- New dev probe `src/bin/handprobe2.rs` (not shipped): asserts the
+  premultiplied contract of `HandImage::argb_pixels()` against known
+  probe pixels of `assets/hand_glove.png` (straight → premultiplied).
+
 ## v0.9.3
 
 ### Fixed

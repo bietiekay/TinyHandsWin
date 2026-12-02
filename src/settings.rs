@@ -6,9 +6,11 @@
 //! compact per-tab rows, group boxes sized to their content):
 //!
 //! - **Pointer** tab: style combo (built-ins + custom hands,
-//!   "current" marked), pointer-size trackbar (0.08…0.20, step 0.01,
-//!   reference default 0.13), "Show shadow" checkbox, "Show ink button
-//!   in the toolbar" checkbox (reference `showInkButton`).
+//!   "current" marked; v0.10.0 owner-drawn rows — each row shows a
+//!   24 px **hand-only** thumbnail, laser row a red dot), pointer-size
+//!   trackbar (0.08…0.20, step 0.01, reference default 0.13),
+//!   "Show shadow" checkbox, "Show ink button in the toolbar"
+//!   checkbox (reference `showInkButton`).
 //! - **Ink** tab: colour combo ("Match the pointer" + 8 fixed
 //!   colours), fade combo ("Keep" = 0, "3 s", "6 s", "10 s").
 //! - **Sound** tab: tap-sound combo (thock/click/pop/wood/boop/
@@ -23,9 +25,10 @@
 //!   (Ctrl/Alt/Win/Shift + letter/digit/F1–F12; Esc cancels), the app
 //!   re-registers atomically (both-or-none, rollback + error line).
 //! - **Toolbar** tab: a listbox of every style (pinned
-//!   entries carry a "● "); clicking an entry pins/unpins it
-//!   (insert before the trailing laser, max 8, empty → defaults),
-//!   plus a "Reset to defaults" button.
+//!   entries carry a "● "; v0.10.0 owner-drawn rows with the same
+//!   hand-only thumbnails as the style combo); clicking an entry
+//!   pins/unpins it (insert before the trailing laser, max 8, empty →
+//!   defaults), plus a "Reset to defaults" button.
 //! - **Hands** tab: the custom-hands listbox, "Make your own…"
 //!   (PNG open dialog → `custom_hands::add` import pipeline) and
 //!   "Remove" (deletes the selected hand; the app falls back to
@@ -80,13 +83,18 @@ use std::sync::{LazyLock, Mutex, Once};
 
 use windows::core::{BOOL, PWSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, COLOR_WINDOW, COLOR_WINDOWTEXT, DrawTextW, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FillRect, GetSysColor, GetSysColorBrush, HDC, SetTextColor, SYS_COLOR_INDEX,
+};
+use windows::Win32::Graphics::GdiPlus::InterpolationModeHighQualityBicubic;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, INITCOMMONCONTROLSEX_ICC,
-    InitCommonControlsEx, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TCM_GETCURSEL,
+    DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+    INITCOMMONCONTROLSEX_ICC, InitCommonControlsEx, MEASUREITEMSTRUCT, ODA_FOCUS, ODS_SELECTED,
+    ODT_COMBOBOX, ODT_LISTBOX, TBM_SETPOS, TBM_SETRANGE, TBS_HORZ, TCM_GETCURSEL,
     TCM_INSERTITEMW, TCM_SETCURSEL, TAB_CONTROL_ITEM_STATE, TCIF_TEXT, TCITEMW,
 };
 use windows::Win32::UI::Controls::Dialogs::{
@@ -98,21 +106,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETITEMHEIGHT, CB_RESETCONTENT,
-    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CreateWindowExW,
+    CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETITEMHEIGHT, CB_GETLBTEXT,
+    CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
+    CBS_OWNERDRAWFIXED, CreateWindowExW,
     DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetWindowRect, HMENU,
-    HWND_TOPMOST, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTOPINDEX,
-    LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX,
-    LBS_HASSTRINGS, LBS_NOTIFY, MoveWindow, RegisterClassW, SendMessageW, SetForegroundWindow,
+    HWND_TOPMOST, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT,
+    LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX,
+    LBS_HASSTRINGS, LBS_NOTIFY, LBS_OWNERDRAWFIXED, MoveWindow, RegisterClassW, SendMessageW,
+    SetForegroundWindow,
     SetWindowPos, SetWindowTextW, ShowWindow,
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_DRAWFRAME, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, WS_BORDER,
     WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, WNDCLASSW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_KEYDOWN,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DRAWITEM, WM_KEYDOWN, WM_MEASUREITEM,
 };
 
 use crate::custom_hands;
-use crate::gdiplus::GdiPlus;
+use crate::discovery;
+use crate::gdiplus::{self, Framebuffer, GdiPlus, HandImage};
 use crate::hotkeys;
+use crate::paths;
 use crate::styles;
 use crate::types::Rect;
 
@@ -344,6 +356,18 @@ const ID_TOOLBAR_ENABLED_CHECK: u16 = 126;
 
 const WM_COMMAND: u32 = 0x0111;
 
+/// Row height for the owner-drawn rows of the style combo and pin
+/// list (v0.10.0): 32 px leaves room for the 24 px hand-only
+/// thumbnail. The style combo itself grew from 24 to 32 px to match.
+const STYLE_ROW_H: u32 = 32;
+/// Hand-only thumbnail size inside owner-drawn rows (rod excluded —
+/// same crop as the toolbar buttons).
+const STYLE_THUMB: i32 = 24;
+/// winuser.h owner-draw item-action value not bound in windows-rs
+/// 0.61.3 (ODA_DRAWENTIRE = 1, ODA_SELECT = 2, ODA_DRAWITEMSTATIC = 3,
+/// ODA_FOCUS = 4 are the remaining documented values).
+const ODA_DRAWITEMBACKGROUND: u32 = 0;
+
 // Not bound in windows-rs 0.61.3 — documented winuser.h/comctl32 values
 // (see the module note).
 const SS_LEFT: u32 = 0;
@@ -353,6 +377,10 @@ const TBH_TRACKING: u32 = 3;
 const TBSCHEMCHANGETRACKING: u32 = 6;
 const BM_GETCHECK: u32 = 240;
 const LBN_SELCHANGE: u32 = 1;
+/// winuser.h sys-color indices not bound in windows-rs 0.61.3
+/// (COLOR_WINDOW / COLOR_WINDOWTEXT are bound in `Win32::Graphics::Gdi`).
+const COLOR_HILIGHT: SYS_COLOR_INDEX = SYS_COLOR_INDEX(14);
+const COLOR_HILIGHTTEXT: SYS_COLOR_INDEX = SYS_COLOR_INDEX(15);
 
 /// All child control handles (the WndProc has no `self`; it identifies
 /// combos/listboxes by handle, and reads state through these handles).
@@ -404,6 +432,26 @@ static RECORDING: AtomicU8 = AtomicU8::new(0);
 /// The last accepted shortcut labels (restores the recorder button
 /// text after an Esc cancel, before the app's update_state lands).
 static SHORTCUT_LABELS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// Hand-only thumbnail as plain pixel data — the `Framebuffer` type
+/// holds GDI handles (not `Send`), so the process-wide cache below
+/// stores the decoded pixels instead and rebuilds a short-lived
+/// `Framebuffer` at draw time.
+#[derive(Clone)]
+struct ThumbBits {
+    w: i32,
+    h: i32,
+    /// Premultiplied `0xAARRGGBB`, row-major, row 0 = top.
+    px: Vec<u32>,
+}
+
+/// Hand-only thumbnails for the owner-drawn rows of the style combo
+/// and pin list (v0.10.0), keyed by style id. Filled lazily on first
+/// draw (one PNG load + metrics + `STYLE_THUMB` px crop per style),
+/// kept for the app's lifetime. `None` entry = laser dot or a load
+/// failure (row draws text only).
+static STYLE_THUMBS: LazyLock<Mutex<HashMap<String, Option<ThumbBits>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -655,6 +703,38 @@ unsafe extern "system" fn settings_wnd_proc(
                 push_change(change);
             }
             return LRESULT(0); // swallow the key while recording
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    // Owner-drawn rows of the style combo + pin list (v0.10.0): fixed
+    // row height, then background + hand-only thumbnail + row text.
+    if msg == WM_MEASUREITEM {
+        let mi = l.0 as *mut MEASUREITEMSTRUCT;
+        if !mi.is_null() {
+            // SAFETY: the system owns the struct for the duration of
+            // the message; we read CtlType/CtlID and write itemHeight.
+            let mi = unsafe { &mut *mi };
+            if (mi.CtlID == ID_STYLE_COMBO as u32 || mi.CtlID == ID_PIN_LIST as u32)
+                && (mi.CtlType == ODT_COMBOBOX || mi.CtlType == ODT_LISTBOX)
+            {
+                mi.itemHeight = STYLE_ROW_H;
+                return LRESULT(1);
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
+    if msg == WM_DRAWITEM {
+        let di = l.0 as *const DRAWITEMSTRUCT;
+        if !di.is_null() {
+            // SAFETY: the system owns the struct for the duration of
+            // the message; the handler only reads it.
+            let di = unsafe { &*di };
+            if (di.CtlID == ID_STYLE_COMBO as u32 && di.CtlType == ODT_COMBOBOX)
+                || (di.CtlID == ID_PIN_LIST as u32 && di.CtlType == ODT_LISTBOX)
+            {
+                draw_style_row(di);
+                return LRESULT(1);
+            }
         }
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     }
@@ -1074,6 +1154,189 @@ fn rebuild_combo(combo: HWND, titles: &[String], ids: &[String], select: &str) {
     fill_combo(combo, titles, ids, select);
 }
 
+// ---- Owner-drawn row rendering (v0.10.0) ---------------------------------
+
+/// Resolve a style's asset path: built-ins + discovered hands from
+/// `assets/`, custom hands from the hands dir; `None` for the laser
+/// (no asset). Same resolution logic as `toolbar::hand_thumb`.
+fn style_asset_path(style_id: &str) -> Option<PathBuf> {
+    if let Some(name) = styles::asset_name(style_id) {
+        Some(paths::asset_path(&name))
+    } else if styles::is_custom(style_id) {
+        Some(custom_hands::hand_path(style_id))
+    } else {
+        discovery::path_for(style_id)
+    }
+}
+
+/// `STYLE_THUMB`×`STYLE_THUMB` hand-only thumbnail (rod excluded, same
+/// crop as the toolbar buttons) for a style, or `None` for the laser /
+/// on any load or measure failure.
+fn thumb_for_style(style_id: &str) -> Option<ThumbBits> {
+    let path = style_asset_path(style_id)?;
+    let img = HandImage::load(&path).ok()?;
+    let metrics = img.metrics()?;
+    let fb = img.thumbnail(&metrics, STYLE_THUMB).ok()?;
+    let (w, h) = fb.size();
+    let mut px = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            px.push(fb.pixel(x, y));
+        }
+    }
+    Some(ThumbBits { w, h, px })
+}
+
+/// Cached thumbnail for `style_id`; loaded on first use and kept for
+/// the app's lifetime (one entry per style id, a few KB each).
+fn thumb_cached(style_id: &str) -> Option<ThumbBits> {
+    let mut thumbs = STYLE_THUMBS.lock().ok()?;
+    if !thumbs.contains_key(style_id) {
+        thumbs.insert(style_id.to_string(), thumb_for_style(style_id));
+    }
+    thumbs.get(style_id).and_then(|t| t.as_ref().cloned())
+}
+
+/// The row's own text (incl. the "(current)" marker and the pinned
+/// "● " prefix) via `CB_GETLBTEXT` / `LB_GETTEXT`.
+fn row_text(di: &DRAWITEMSTRUCT) -> String {
+    let msg = if di.CtlID == ID_STYLE_COMBO as u32 {
+        CB_GETLBTEXT
+    } else {
+        LB_GETTEXT
+    };
+    let len =
+        unsafe { SendMessageW(di.hwndItem, msg, Some(WPARAM(di.itemID as usize)), None) }
+            .0 as i32;
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let n = unsafe {
+        SendMessageW(
+            di.hwndItem,
+            msg,
+            Some(WPARAM(di.itemID as usize)),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
+        )
+    }
+    .0 as i32;
+    String::from_utf16_lossy(&buf[..n.max(0).min(len) as usize])
+}
+
+/// The style id of an owner-drawn row (row index → `COMBO_OPTIONS` list).
+fn row_style_id(di: &DRAWITEMSTRUCT) -> Option<String> {
+    option_ids(di.CtlID as u16).and_then(|ids| ids.get(di.itemID as usize).cloned())
+}
+
+/// The laser-dot icon for owner-drawn rows (matches the red dot the
+/// toolbar uses for the laser style).
+fn draw_laser_dot(hdc: HDC, rc: RECT) {
+    let Ok(g) = gdiplus::graphics_from_dc(hdc) else {
+        return;
+    };
+    let Ok(fill) = gdiplus::create_solid_fill(styles::INK_RED) else {
+        let _ = gdiplus::delete_graphics(g);
+        return;
+    };
+    let cx = rc.left as f32 + 16.0;
+    let cy = (rc.top as f32 + rc.bottom as f32) / 2.0;
+    let r = 6.0;
+    let _ = gdiplus::fill_ellipse(g, fill, cx - r, cy - r, 2.0 * r, 2.0 * r);
+    let _ = gdiplus::delete_solid_fill(fill);
+    let _ = gdiplus::delete_graphics(g);
+}
+
+/// Owner-draw one row of the style combo or pin list (v0.10.0):
+/// background, hand-only thumbnail (or laser dot), then the row text.
+/// Called from the settings window's WndProc on `WM_DRAWITEM`.
+fn draw_style_row(di: &DRAWITEMSTRUCT) {
+    let hdc = di.hDC;
+    let rc = di.rcItem;
+    let selected = di.itemState.0 & ODS_SELECTED.0 != 0;
+
+    // 1) Background — covers ODA_DRAWITEMBACKGROUND (0) on its own.
+    let bg = unsafe { GetSysColorBrush(if selected { COLOR_HILIGHT } else { COLOR_WINDOW }) };
+    unsafe {
+        FillRect(hdc, std::ptr::addr_of!(rc), bg);
+    }
+
+    // Focus-only request: keep the default focus rectangle.
+    if di.itemAction.0 == ODA_FOCUS.0 || di.itemAction.0 == ODA_DRAWITEMBACKGROUND {
+        return;
+    }
+
+    // 2) Thumbnail (hand-only, rod excluded) or laser dot.
+    if let Some(id) = row_style_id(di) {
+        if id == styles::LASER_ID {
+            draw_laser_dot(hdc, rc);
+        } else if let Some(tb) = thumb_cached(&id) {
+            if let Ok(fb) = Framebuffer::new(tb.w, tb.h) {
+                // SAFETY: `fb.bits` points at `w*h*4` writable bytes of
+                // the freshly created DIB; `tb.px` holds exactly
+                // `w*h` u32 values.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        tb.px.as_ptr(),
+                        fb.bits() as *mut u32,
+                        tb.px.len(),
+                    );
+                }
+                if let Ok(timg) = fb.as_image() {
+                    if let Ok(g) = gdiplus::graphics_from_dc(hdc) {
+                        let _ = gdiplus::set_interpolation_mode(
+                            g,
+                            InterpolationModeHighQualityBicubic,
+                        );
+                        let ty = (rc.top + rc.bottom) / 2 - STYLE_THUMB / 2;
+                        let _ = gdiplus::draw_image_rect_rect_i(
+                            g,
+                            timg,
+                            rc.left + 4,
+                            ty,
+                            STYLE_THUMB,
+                            STYLE_THUMB,
+                            0,
+                            0,
+                            STYLE_THUMB,
+                            STYLE_THUMB,
+                        );
+                        let _ = gdiplus::delete_graphics(g);
+                    }
+                    gdiplus::dispose_image(timg);
+                }
+                // `fb` drops here: DIB + DC are released.
+            }
+        }
+    }
+
+    // 3) Row text in the system (highlight-aware) colour.
+    let text = row_text(di);
+    if text.is_empty() {
+        return;
+    }
+    let mut tw = wide(&text);
+    unsafe {
+        SetTextColor(
+            hdc,
+            COLORREF(GetSysColor(if selected {
+                COLOR_HILIGHTTEXT
+            } else {
+                COLOR_WINDOWTEXT
+            })),
+        );
+        let mut tr = rc;
+        tr.left += 34;
+        tr.right -= 4;
+        let _ = DrawTextW(
+            hdc,
+            &mut tw,
+            std::ptr::addr_of_mut!(tr),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+}
+
 fn interact_title(k: &str) -> String {
     match k {
         "alt" => "Alt".to_string(),
@@ -1152,11 +1415,14 @@ impl Settings {
         }
 
         // ---- Pointer tab --------------------------------------------
+        // v0.10.0: owner-drawn rows (hand-only thumbnail + text); the
+        // 32 px height matches `STYLE_ROW_H` so the closed control and
+        // the dropdown rows render identically.
         let style_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
-                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            28, 64, 300, 24, ID_STYLE_COMBO, instance,
+                | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32),
+            28, 64, 300, 32, ID_STYLE_COMBO, instance,
         )?;
         let size_track = create_child(
             hwnd, "msctls_trackbar32", "",
@@ -1304,10 +1570,12 @@ impl Settings {
         )?;
 
         // ---- Toolbar (pin styles) tab ---------------------------------
+        // v0.10.0: owner-drawn rows (hand-only thumbnail + text;
+        // pinned rows keep the "● " prefix from `pin_titles`).
         let pin_list = create_child(
             hwnd, "ListBox", "",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER
-                | WINDOW_STYLE((LBS_NOTIFY | LBS_HASSTRINGS) as u32),
+                | WINDOW_STYLE((LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32),
             28, 64, 252, 140, ID_PIN_LIST, instance,
         )?;
         let pin_reset_btn = create_child(
@@ -1527,6 +1795,13 @@ impl Settings {
             tap_passthrough_check,
             interact_on,
         );
+        // Register the style id lists before the first fill, so the
+        // owner-drawn rows (v0.10.0) can resolve their style id on the
+        // very first paint — before `update_state` re-registers them.
+        if let Ok(mut m) = COMBO_OPTIONS.lock() {
+            m.insert(ID_STYLE_COMBO, state.style_ids.clone());
+            m.insert(ID_PIN_LIST, style_ids_of(state));
+        }
         fill_combo(style_combo, &style_titles_with_marker(state), &state.style_ids, &state.current_style);
         let ink_ids = std::iter::once(styles::INK_MATCH.to_string())
             .chain(styles::INK_FIXED.iter().map(|(id, _, _)| id.to_string()))
