@@ -3,6 +3,30 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.10.1
+
+### Fixed
+
+- **App crash when opening the settings window** (reported issue,
+  v0.10.0 regression): the owner-drawn rows of the style combo and
+  pin list resolved their display text with `CB_GETLBTEXT` /
+  `LB_GETTEXT` sent to the control *from inside the control's own
+  `WM_DRAWITEM` dispatch*. That re-entrant send corrupted the
+  control's native state and crashed the process on the first
+  closed-state draw of the style combo (Windows Event Log:
+  `0xC0000005` access violation → `0xC000041D` stack buffer overrun;
+  reproduced and isolated with the `settingsprobe` dev binary — the
+  identical query from outside the draw dispatch works fine). The row
+  text is now read from a static `ROW_TITLES` registry (control id →
+  row display titles), populated in lockstep with every
+  combo/listbox fill and rebuild (create + `update_state`); the
+  registry holds exactly the strings the control was filled with, so
+  the rendered text is identical — without any message traffic to an
+  owner-drawn control while it is drawing. Verified: the probe opens
+  the settings window, draws the style combo row
+  ("Lavender toy (current)") and the pin list rows ("● Lavender toy",
+  …) in both tabs, and exits cleanly.
+
 ## v0.10.0
 
 ### Fixed

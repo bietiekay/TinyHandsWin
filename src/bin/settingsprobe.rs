@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Controls::{
-    TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_INSERTITEMW,
+    TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_INSERTITEMW, TCM_SETCURSEL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect,
@@ -312,6 +312,79 @@ fn main() {
         .expect("Settings::create failed");
     settings.open();
     pump(800);
+
+    // v0.10.1 verification: switch to the Toolbar tab (index 4) so the
+    // owner-drawn pin list draws its rows too, then back to Pointer.
+    {
+        static FOUND_TAB: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "system" fn find_tab(hwnd: HWND, _l: LPARAM) -> BOOL {
+            let mut buf = [0u16; 32];
+            let n = unsafe { GetClassNameW(hwnd, &mut buf[..]) };
+            if n > 0 && nul_take(&buf) == "SysTabControl32" {
+                FOUND_TAB.store(hwnd.0 as usize, Ordering::SeqCst);
+            }
+            BOOL(1)
+        }
+        let settings_hwnd = find_settings_window();
+        if !settings_hwnd.0.is_null() {
+            unsafe {
+                let _ = EnumChildWindows(Some(settings_hwnd), Some(find_tab), LPARAM(0));
+            }
+        }
+        let tab_hwnd = HWND(FOUND_TAB.load(Ordering::SeqCst) as *mut core::ffi::c_void);
+        if !tab_hwnd.0.is_null() {
+            out(&format!("TAB_HWD: {:08x}", tab_hwnd.0 as usize));
+            for sel in [4usize, 0usize] {
+                unsafe {
+                    let _ = SendMessageW(tab_hwnd, TCM_SETCURSEL, Some(WPARAM(sel)), None);
+                }
+                pump(600);
+            }
+            // v0.10.1: force-show both listboxes so the pin list's
+            // owner-drawn rows are actually painted in the probe.
+            static FOUND_LISTBOXES: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            // Can't collect two handles in one atomic, so a second one.
+            static FOUND_LISTBOX2: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let mut count = 0usize;
+            unsafe extern "system" fn find_listbox2(hwnd: HWND, l: LPARAM) -> BOOL {
+                let counter = l.0 as *mut usize;
+                let mut buf = [0u16; 32];
+                if unsafe { GetClassNameW(hwnd, &mut buf[..]) } > 0
+                    && nul_take(&buf) == "ListBox"
+                {
+                    let idx = *counter;
+                    *counter += 1;
+                    match idx {
+                        0 => FOUND_LISTBOXES.store(hwnd.0 as usize, Ordering::SeqCst),
+                        1 => FOUND_LISTBOX2.store(hwnd.0 as usize, Ordering::SeqCst),
+                        _ => {}
+                    }
+                }
+                BOOL(1)
+            }
+            unsafe {
+                let _ = EnumChildWindows(Some(settings_hwnd), Some(find_listbox2), LPARAM(&mut count as *mut usize as isize));
+            }
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+            for lb in [FOUND_LISTBOXES.load(Ordering::SeqCst), FOUND_LISTBOX2.load(Ordering::SeqCst)]
+                .into_iter()
+                .filter(|h| *h != 0)
+            {
+                let h = HWND(lb as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                    out(&format!("SHOW_LISTBOX: {:08x}", lb));
+                }
+            }
+            pump(800);
+            out("TAB_SWITCH: Toolbar tab drawn, back to Pointer");
+        } else {
+            out("TAB_SWITCH: tab control not found");
+        }
+    }
 
     let hwnd = find_settings_window();
     if hwnd.0.is_null() {

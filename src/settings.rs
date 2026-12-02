@@ -106,11 +106,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETITEMHEIGHT, CB_GETLBTEXT,
+    CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETITEMHEIGHT,
     CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
     CBS_OWNERDRAWFIXED, CreateWindowExW,
     DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetWindowRect, HMENU,
-    HWND_TOPMOST, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT,
+    HWND_TOPMOST, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
     LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX,
     LBS_HASSTRINGS, LBS_NOTIFY, LBS_OWNERDRAWFIXED, MoveWindow, RegisterClassW, SendMessageW,
     SetForegroundWindow,
@@ -426,6 +426,16 @@ static REGISTRY: Mutex<Option<ChildRegistry>> = Mutex::new(None);
 /// Control id → option ids (combo/listbox order), for the
 /// CBN_SELCHANGE / LBN_SELCHANGE → `SettingsChange` translation.
 static COMBO_OPTIONS: LazyLock<Mutex<HashMap<u16, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Control id → row display titles (combo/listbox row order), for the
+/// owner-drawn rows (v0.10.0). The row text is resolved from this
+/// registry, NOT from `CB_GETLBTEXT` / `LB_GETTEXT`: sending that
+/// message to the control while it is mid-`WM_DRAWITEM` dispatch
+/// corrupts its native state and crashes the process (repro: first
+/// closed-state draw of the style combo — `0xC0000005` →
+/// `0xC000041D`; the same query from outside the draw dispatch works
+/// fine). Populated in lockstep with the combo/listbox fills.
+static ROW_TITLES: LazyLock<Mutex<HashMap<u16, Vec<String>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Shortcut recording in flight: 0 = idle, 1 = toggle, 2 = clear.
 static RECORDING: AtomicU8 = AtomicU8::new(0);
@@ -1198,30 +1208,28 @@ fn thumb_cached(style_id: &str) -> Option<ThumbBits> {
 }
 
 /// The row's own text (incl. the "(current)" marker and the pinned
-/// "● " prefix) via `CB_GETLBTEXT` / `LB_GETTEXT`.
+/// "● " prefix), read from the `ROW_TITLES` registry.
+///
+/// v0.10.1: this previously queried the control via `CB_GETLBTEXT` /
+/// `LB_GETTEXT` from inside the control's own `WM_DRAWITEM` dispatch.
+/// That re-entrant send corrupted the control's native state and
+/// crashed the process on the first closed-state draw of the style
+/// combo (`0xC0000005` access violation → `0xC000041D` stack buffer
+/// overrun; the identical query from outside the draw dispatch works
+/// fine). The registry holds exactly the strings the control was
+/// filled with, so the result is identical — without re-entrancy.
 fn row_text(di: &DRAWITEMSTRUCT) -> String {
-    let msg = if di.CtlID == ID_STYLE_COMBO as u32 {
-        CB_GETLBTEXT
-    } else {
-        LB_GETTEXT
-    };
-    let len =
-        unsafe { SendMessageW(di.hwndItem, msg, Some(WPARAM(di.itemID as usize)), None) }
-            .0 as i32;
-    if len <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; (len + 1) as usize];
-    let n = unsafe {
-        SendMessageW(
-            di.hwndItem,
-            msg,
-            Some(WPARAM(di.itemID as usize)),
-            Some(LPARAM(buf.as_mut_ptr() as isize)),
-        )
-    }
-    .0 as i32;
-    String::from_utf16_lossy(&buf[..n.max(0).min(len) as usize])
+    ROW_TITLES
+        .lock()
+        .ok()
+        .map(|guard| {
+            guard
+                .get(&(di.CtlID as u16))
+                .and_then(|rows| rows.get(di.itemID as usize))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
 }
 
 /// The style id of an owner-drawn row (row index → `COMBO_OPTIONS` list).
@@ -1795,14 +1803,21 @@ impl Settings {
             tap_passthrough_check,
             interact_on,
         );
-        // Register the style id lists before the first fill, so the
-        // owner-drawn rows (v0.10.0) can resolve their style id on the
-        // very first paint — before `update_state` re-registers them.
+        // Register the style id lists + row display titles before the
+        // first fill, so the owner-drawn rows (v0.10.0) can resolve
+        // their style id and text on the very first paint — before
+        // `update_state` re-registers them.
+        let style_titles = style_titles_with_marker(state);
+        let pin_rows = pin_titles(state);
         if let Ok(mut m) = COMBO_OPTIONS.lock() {
             m.insert(ID_STYLE_COMBO, state.style_ids.clone());
             m.insert(ID_PIN_LIST, style_ids_of(state));
         }
-        fill_combo(style_combo, &style_titles_with_marker(state), &state.style_ids, &state.current_style);
+        if let Ok(mut m) = ROW_TITLES.lock() {
+            m.insert(ID_STYLE_COMBO, style_titles.clone());
+            m.insert(ID_PIN_LIST, pin_rows.clone());
+        }
+        fill_combo(style_combo, &style_titles, &state.style_ids, &state.current_style);
         let ink_ids = std::iter::once(styles::INK_MATCH.to_string())
             .chain(styles::INK_FIXED.iter().map(|(id, _, _)| id.to_string()))
             .collect::<Vec<_>>();
@@ -1830,7 +1845,7 @@ impl Settings {
         let interact_titles: Vec<String> =
             styles::INTERACT_CHOICES.iter().map(|k| interact_title(k)).collect();
         fill_combo(interact_combo, &interact_titles, &interact_ids, &state.interact_key);
-        rebuild_listbox(pin_list, &pin_titles(state), &style_ids_of(state));
+        rebuild_listbox(pin_list, &pin_rows, &style_ids_of(state));
         rebuild_listbox(hands_list, &state.custom_styles.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(), &state.custom_styles.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>());
 
         // ---- Register for the WndProc ---------------------------------
@@ -1854,6 +1869,10 @@ impl Settings {
                 ID_HANDS_LIST,
                 state.custom_styles.iter().map(|(i, _)| i.clone()).collect(),
             );
+        }
+        if let Ok(mut m) = ROW_TITLES.lock() {
+            m.insert(ID_STYLE_COMBO, style_titles.clone());
+            m.insert(ID_PIN_LIST, pin_rows.clone());
         }
         *SHORTCUT_LABELS.lock().expect("SHORTCUT_LABELS poisoned") =
             (state.toggle_label.clone(), state.clear_label.clone());
@@ -1972,14 +1991,18 @@ impl Settings {
     pub fn update_state(&mut self, state: &SettingsState) {
         unsafe {
             // Style combo rebuilds: custom hands appear/disappear.
+            let style_titles = style_titles_with_marker(state);
             rebuild_combo(
                 self.style_combo,
-                &style_titles_with_marker(state),
+                &style_titles,
                 &state.style_ids,
                 &state.current_style,
             );
             if let Ok(mut m) = COMBO_OPTIONS.lock() {
                 m.insert(ID_STYLE_COMBO, state.style_ids.clone());
+            }
+            if let Ok(mut m) = ROW_TITLES.lock() {
+                m.insert(ID_STYLE_COMBO, style_titles);
             }
             let _ = SendMessageW(
                 self.size_track,
@@ -2130,9 +2153,13 @@ impl Settings {
                 None,
             );
             // Pin listbox + hands listbox rebuilds.
-            rebuild_listbox(self.pin_list, &pin_titles(state), &style_ids_of(state));
+            let pin_rows = pin_titles(state);
+            rebuild_listbox(self.pin_list, &pin_rows, &style_ids_of(state));
             if let Ok(mut m) = COMBO_OPTIONS.lock() {
                 m.insert(ID_PIN_LIST, style_ids_of(state));
+            }
+            if let Ok(mut m) = ROW_TITLES.lock() {
+                m.insert(ID_PIN_LIST, pin_rows);
             }
             rebuild_listbox(
                 self.hands_list,
