@@ -1,25 +1,12 @@
 //! The first-start "Getting started" wizard — the Windows counterpart
-//! of the macOS reference's welcome sheet: a classic fixed-size
-//! top-level window (560×460, no resize/maximize, plain `Button`/
-//! `Static` controls, no GDI+) with three pages that explain the tool.
+//! of the macOS reference's welcome sheet: a fixed-size 640×500
+//! top-level window with native controls and three short pages.
 //!
 //! Pages:
 //!
-//! 1. **What TinyHands is** — the hand-on-a-stick follows the cursor;
-//!    a click becomes a swallowed "tiny tap" with a press animation
-//!    and sound; the pointer is switched from the toolbar, the tray
-//!    icon or the default shortcut (Ctrl+Alt+H); the toolbar
-//!    auto-hides.
-//! 2. **How to use it** — tap = swallowed click + sound;
-//!    hold-and-drag draws ink (clear with the clear shortcut / tray
-//!    menu); the interact key (default Alt) held while clicking passes
-//!    a real click through (the system cursor appears, the hand stays
-//!    visible); the optional "Interact taps" mode inverts both roles;
-//!    everything is adjustable in Settings.
-//! 3. **Where to go from here** — the seven settings tabs, toolbar
-//!    pinning + custom hands, the render mode, and that this wizard
-//!    can be re-opened from the tray icon menu
-//!    ("Help / Getting started") or Settings → General.
+//! 1. **Welcome** — turn on the pointer, tap, click through.
+//! 2. **Draw** — draw, clear, switch off.
+//! 3. **Personalise** — settings, toolbar, custom hands and help.
 //!
 //! Layout: the bottom chrome (page counter + Back / Next / Done) is
 //! positioned relative to the client rect (`GetClientRect`), so it
@@ -47,10 +34,11 @@ use std::sync::Once;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetSysColorBrush, COLOR_BTNFACE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     HMENU, HWND_TOPMOST, RegisterClassW, SetForegroundWindow, SetWindowPos,
     SetWindowTextW, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOACTIVATE, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP,
@@ -61,12 +49,12 @@ use crate::types::Rect;
 
 const CLASS_NAME: &str = "TinyHandsWizard";
 const WINDOW_TITLE: &str = "TinyHands — Getting started";
-const WIN_W: i32 = 560;
-const WIN_H: i32 = 460;
+const WIN_W: i32 = 640;
+const WIN_H: i32 = 500;
 
 const PAGE_COUNT: usize = 3;
-/// Max statics on one page; per-page lists are padded to this.
-const PAGE_MAX_CONTROLS: usize = 2;
+/// Title and three short instructions on each page.
+const PAGE_MAX_CONTROLS: usize = 4;
 
 // Control ids (the CreateWindowExW `hmenu` parameter doubles as the
 // control id for child windows).
@@ -122,6 +110,7 @@ fn ensure_class() -> std::io::Result<()> {
         wc.lpfnWndProc = Some(wizard_wnd_proc);
         wc.hInstance = instance;
         wc.lpszClassName = PCWSTR(class.as_ptr());
+        wc.hbrBackground = unsafe { GetSysColorBrush(COLOR_BTNFACE) };
         let atom = unsafe { RegisterClassW(std::ptr::addr_of!(wc)) };
         if atom == 0 {
             panic!("RegisterClassW failed for {CLASS_NAME}");
@@ -213,6 +202,7 @@ fn apply_page(page: i32) {
     let _ = unsafe {
         ShowWindow(done, if last { SW_SHOWNOACTIVATE } else { SW_HIDE })
     };
+    let _ = unsafe { SetFocus(Some(if last { done } else { next })) };
 }
 
 /// WndProc of the wizard window: page navigation on the shared
@@ -322,110 +312,117 @@ impl Wizard {
         })?;
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let btn_y = ch - 48; // 28 px button + 20 px bottom margin
-        let counter_y = btn_y - 30;
-        let body_h = counter_y - 12 - 52;
-        let text_w = cw - 48;
-        let next_x = (cw - 90) / 2;
+        let btn_y = ch - 54;
+        let counter_y = btn_y - 34;
+        let text_w = cw - 64;
+        let next_x = cw - 32 - 112;
 
         // ---- Page 1: What TinyHands is --------------------------------
         let p1_title = create_child(
-            hwnd, "Static", "What TinyHands is",
+            hwnd, "Static", "Welcome to TinyHands",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, 18, text_w, 24, 0, instance,
+            32, 24, text_w, 34, 0, instance,
         )?;
-        let p1_body = create_child(
+        let p1_step1 = create_child(
             hwnd, "Static",
-            "TinyHands puts a small hand on a stick that follows your\n\
-             cursor across every application.\n\n\
-             By default a click becomes a \"tiny tap\": the hand swallows\n\
-             the click with a press animation and a sound, so the app\n\
-             underneath does not receive it. Hold the interact key\n\
-             (default Alt) while clicking to send a real click instead.\n\n\
-             Turn the pointer on or off from the bottom toolbar, the\n\
-             tray icon, or the default shortcut Ctrl+Alt+H. The toolbar\n\
-             auto-hides after a few seconds and comes back when you\n\
-             move the mouse to the bottom edge.",
+            "1  Turn on the pointer\nBy default, press Ctrl+Alt+H or click the TinyHands tray icon. A small hand follows your cursor.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, 52, text_w, body_h, 0, instance,
+            32, 92, text_w, 72, 0, instance,
+        )?;
+        let p1_step2 = create_child(
+            hwnd, "Static",
+            "2  Tap to point something out\nA normal click animates the hand and plays a sound. The app underneath does not receive the click.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 182, text_w, 72, 0, instance,
+        )?;
+        let p1_step3 = create_child(
+            hwnd, "Static",
+            "3  Click through when you need to\nHold Alt and click to interact with the app underneath.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 272, text_w, 72, 0, instance,
         )?;
 
         // ---- Page 2: How to use it ------------------------------------
         let p2_title = create_child(
-            hwnd, "Static", "How to use it",
+            hwnd, "Static", "Draw, clear and switch off",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, 18, text_w, 24, 0, instance,
+            32, 24, text_w, 34, 0, instance,
         )?;
-        let p2_body = create_child(
+        let p2_step1 = create_child(
             hwnd, "Static",
-            "Tap: click anywhere — the hand swallows the click and\n\
-             plays the tap sound.\n\n\
-             Draw: hold the draw key (default Shift) and drag — the\n\
-             hand draws ink. Clear it with the clear shortcut\n\
-             (default Ctrl+Alt+X) or the tray menu.\n\n\
-             Real click: hold the interact key (default Alt) while\n\
-             clicking — the click reaches the app underneath and the\n\
-             system cursor appears. The hand stays visible either way.\n\n\
-             Prefer the other way around? Enable \"Invert: click passes\n\
-             through, hold key to tap\" on the Hotkeys tab of Settings.\n\n\
-             Style, size, ink, sound and shortcuts are all adjustable\n\
-             in the Settings window.",
+            "Draw with Shift\nBy default, hold Shift and drag. Your strokes appear on screen and fade after a moment.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, 52, text_w, body_h, 0, instance,
+            32, 92, text_w, 72, 0, instance,
+        )?;
+        let p2_step2 = create_child(
+            hwnd, "Static",
+            "Clear the drawing\nBy default, press Ctrl+Alt+X or choose Clear from the tray menu.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 182, text_w, 72, 0, instance,
+        )?;
+        let p2_step3 = create_child(
+            hwnd, "Static",
+            "Switch off the pointer\nPress Ctrl+Alt+H again. Esc clears the drawing and switches the pointer off.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 272, text_w, 72, 0, instance,
         )?;
 
         // ---- Page 3: Where to go from here ----------------------------
         let p3_title = create_child(
-            hwnd, "Static", "Where to go from here",
+            hwnd, "Static", "Make it yours",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, 18, text_w, 24, 0, instance,
+            32, 24, text_w, 34, 0, instance,
         )?;
-        let p3_body = create_child(
+        let p3_step1 = create_child(
             hwnd, "Static",
-            "Settings has seven tabs: Pointer, Ink, Sound, Hotkeys,\n\
-             Toolbar, Hands and General.\n\n\
-             Pin styles to the toolbar, make your own hands from a\n\
-             PNG image, and choose the render mode (GDI+ overlay or\n\
-             the modern D3D11/D2D capture renderer) — all in Settings.\n\n\
-             Re-open this guide any time from the tray icon menu:\n\
-             \"Help / Getting started\" — or from Settings, General,\n\
-             \"Getting started…\".\n\n\
-             Close and enjoy: turn the pointer on with Ctrl+Alt+H.",
+            "Choose your hand\nOpen Settings from the tray icon to change its style, size, ink colour and tap sound.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, 52, text_w, body_h, 0, instance,
+            32, 92, text_w, 72, 0, instance,
+        )?;
+        let p3_step2 = create_child(
+            hwnd, "Static",
+            "Arrange the toolbar\nPin your favourite styles on the Toolbar tab. You can also import a transparent PNG on the Hands tab.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 182, text_w, 72, 0, instance,
+        )?;
+        let p3_step3 = create_child(
+            hwnd, "Static",
+            "Find this guide again\nOpen Help / Getting started from the tray menu or from Settings → General.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 272, text_w, 72, 0, instance,
         )?;
 
         // ---- Shared chrome (all pages) --------------------------------
         let counter = create_child(
             hwnd, "Static", "Page 1 of 3",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            24, counter_y, 160, 16, 0, instance,
+            32, counter_y, 160, 24, 0, instance,
         )?;
         let back = create_child(
             hwnd, "Button", "Back",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            24, btn_y, 90, 28, ID_BACK, instance,
+            32, btn_y, 112, 34, ID_BACK, instance,
         )?;
         let next = create_child(
             hwnd, "Button", "Next",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            next_x, btn_y, 90, 28, ID_NEXT, instance,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            next_x, btn_y, 112, 34, ID_NEXT, instance,
         )?;
         let done = create_child(
             hwnd, "Button", "Done",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            cw - 24 - 90, btn_y, 90, 28, ID_DONE, instance,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            next_x, btn_y, 112, 34, ID_DONE, instance,
         )?;
 
         // Register the live controls for the WndProc.
         if let Ok(mut reg) = REGISTRY.lock() {
             *reg = Some(ChildRegistry {
                 page_controls: [
-                    [p1_title.0 as isize, p1_body.0 as isize],
-                    [p2_title.0 as isize, p2_body.0 as isize],
-                    [p3_title.0 as isize, p3_body.0 as isize],
+                    [p1_title.0 as isize, p1_step1.0 as isize, p1_step2.0 as isize, p1_step3.0 as isize],
+                    [p2_title.0 as isize, p2_step1.0 as isize, p2_step2.0 as isize, p2_step3.0 as isize],
+                    [p3_title.0 as isize, p3_step1.0 as isize, p3_step2.0 as isize, p3_step3.0 as isize],
                 ],
-                page_counts: [2, 2, 2],
+                page_counts: [4, 4, 4],
                 counter_static: counter.0 as isize,
                 back_btn: back.0 as isize,
                 next_btn: next.0 as isize,
@@ -435,6 +432,10 @@ impl Wizard {
 
         // Start on page 0: page 1 shown, the others hidden, Back
         // disabled, Next enabled.
+        crate::ui_font::apply_to_children(hwnd);
+        for title in [p1_title, p2_title, p3_title] {
+            crate::ui_font::apply(title, true);
+        }
         PAGE.store(0, Ordering::SeqCst);
         apply_page(0);
         // Back is created enabled — disable it while page 0 is shown.
@@ -461,6 +462,7 @@ impl Wizard {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self._next_btn));
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),

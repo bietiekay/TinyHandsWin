@@ -63,4 +63,5 @@ pub mod styles;
 pub mod toolbar;
 pub mod tray;
 pub mod types;
+pub mod ui_font;
 pub mod zorder;

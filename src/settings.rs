@@ -2,8 +2,8 @@
 //! `SettingsView.swift` / `SettingsWindow.swift`: a classic top-level
 //! window with grouped native controls.
 //!
-//! Layout (single window, 460×310, seven tabs via `SysTabControl32`;
-//! compact per-tab rows, group boxes sized to their content):
+//! Layout: fixed 680×500 window with seven tabs, Segoe UI text and
+//! spacious rows. Each tab has a task-focused group and short help text.
 //!
 //! - **Pointer** tab: style combo (built-ins + custom hands,
 //!   "current" marked; v0.10.0 owner-drawn rows — each row shows a
@@ -12,7 +12,7 @@
 //!   "Show shadow" checkbox, "Show ink button in the toolbar"
 //!   checkbox (reference `showInkButton`).
 //! - **Ink** tab: colour combo ("Match the pointer" + 8 fixed
-//!   colours), fade combo ("Keep" = 0, "3 s", "6 s", "10 s").
+//!   colours), fade combo ("Until cleared" = 0, "3 s", "6 s", "10 s").
 //! - **Sound** tab: tap-sound combo (thock/click/pop/wood/boop/
 //!   squeak), "Hand styles" checkbox, "Laser dot" checkbox.
 //! - **Hotkeys** tab: interact-key combo (Alt/Win/Ctrl/Off),
@@ -29,7 +29,7 @@
 //!   hand-only thumbnails as the style combo); clicking an entry
 //!   pins/unpins it (insert before the trailing laser, max 8, empty →
 //!   defaults), plus a "Reset to defaults" button.
-//! - **Hands** tab: the custom-hands listbox, "Make your own…"
+//! - **Hands** tab: the custom-hands listbox, "Import PNG…"
 //!   (PNG open dialog → `custom_hands::add` import pipeline) and
 //!   "Remove" (deletes the selected hand; the app falls back to
 //!   lavender when it was the current style).
@@ -102,7 +102,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     OPEN_FILENAME_FLAGS,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
+    EnableWindow, GetAsyncKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
@@ -112,11 +112,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetWindowRect, HMENU,
     HWND_TOPMOST, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
     LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL, LB_SETTOPINDEX,
-    LBS_HASSTRINGS, LBS_NOTIFY, LBS_OWNERDRAWFIXED, MoveWindow, RegisterClassW, SendMessageW,
+    LBS_HASSTRINGS, LBS_NOTIFY, LBS_OWNERDRAWFIXED, MB_ICONQUESTION, MB_YESNO,
+    MessageBoxW, MoveWindow, RegisterClassW, SendMessageW,
     SetForegroundWindow,
     SetWindowPos, SetWindowTextW, ShowWindow,
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_DRAWFRAME, SWP_NOMOVE, SWP_NOACTIVATE, SWP_NOSIZE, WS_BORDER,
-    WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, WNDCLASSW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DRAWITEM, WM_KEYDOWN, WM_MEASUREITEM,
 };
 
@@ -294,6 +295,7 @@ pub struct Settings {
     _pin_hint_static: HWND,
     _toolbar_group: HWND,
     hands_list: HWND,
+    hands_hint_static: HWND,
     _add_hand: HWND,
     _remove_hand: HWND,
     _hands_group: HWND,
@@ -310,9 +312,9 @@ pub struct Settings {
 }
 
 const CLASS_NAME: &str = "TinyHandsSettings";
-const WINDOW_TITLE: &str = "TinyHands Settings";
-const WIN_W: i32 = 460;
-const WIN_H: i32 = 310;
+const WINDOW_TITLE: &str = "TinyHands — Settings";
+const WIN_W: i32 = 680;
+const WIN_H: i32 = 500;
 
 /// Tab order + the Hotkeys tab index (drives the "while holding" row).
 const TAB_COUNT: usize = 7;
@@ -531,6 +533,18 @@ fn option_ids(id: u16) -> Option<Vec<String>> {
     COMBO_OPTIONS.lock().ok()?.get(&id).cloned()
 }
 
+fn combo_change(id: u16, value: String) -> Option<SettingsChange> {
+    match id {
+        ID_STYLE_COMBO => Some(SettingsChange::Style(value)),
+        ID_INK_COMBO => Some(SettingsChange::InkChoice(value)),
+        ID_SOUND_COMBO => Some(SettingsChange::SoundChoice(value)),
+        ID_RENDER_COMBO => Some(SettingsChange::RenderMode(value)),
+        ID_DRAW_KEY_COMBO => Some(SettingsChange::DrawKey(value)),
+        ID_INTERACT_COMBO => Some(SettingsChange::InteractKey(value)),
+        _ => None,
+    }
+}
+
 /// CBN_SELCHANGE (combo) / LBN_SELCHANGE (listbox): `idx` is the
 /// selected row; the control is identified by `id`.
 fn push_option_change(id: u16, idx: usize) {
@@ -545,13 +559,9 @@ fn push_option_change(id: u16, idx: usize) {
     } else if id == ID_HANDS_LIST {
         None // selection is read on the Remove click
     } else {
-        option_ids(id).and_then(|l| l.get(idx).cloned()).map(|v| match id {
-            ID_STYLE_COMBO => SettingsChange::Style(v),
-            ID_INK_COMBO => SettingsChange::InkChoice(v),
-            ID_SOUND_COMBO => SettingsChange::SoundChoice(v),
-            ID_RENDER_COMBO => SettingsChange::RenderMode(v),
-            _ => SettingsChange::InteractKey(v),
-        })
+        option_ids(id)
+            .and_then(|l| l.get(idx).cloned())
+            .and_then(|v| combo_change(id, v))
     };
     if let Some(c) = change {
         push_change(c);
@@ -791,6 +801,9 @@ unsafe extern "system" fn settings_wnd_proc(
                         let lb =
                             unsafe { SendMessageW(hwin(l.0), LB_GETCURSEL, None, None) }.0 as i32;
                         let idx = cb.max(lb);
+                        if id == ID_HANDS_LIST {
+                            let _ = unsafe { EnableWindow(hwin(r._remove_hand), idx >= 0) };
+                        }
                         if idx >= 0 {
                             push_option_change(id, idx as usize);
                         }
@@ -893,7 +906,15 @@ unsafe extern "system" fn settings_wnd_proc(
                                 }
                             }
                         }
-                        ID_RESET_BTN => push_change(SettingsChange::Reset),
+                        ID_RESET_BTN => {
+                            let message = wide("Reset pointer, ink, sound and shortcut settings to their defaults?\n\nImported hands and the Windows sign-in setting are kept.");
+                            let title = wide("Reset TinyHands settings");
+                            if unsafe {
+                                MessageBoxW(Some(hwnd), PCWSTR(message.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONQUESTION)
+                            } == windows::Win32::UI::WindowsAndMessaging::IDYES {
+                                push_change(SettingsChange::Reset);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1365,9 +1386,20 @@ fn draw_title(k: &str) -> String {
 
 fn fade_title(s: i32) -> String {
     if s == 0 {
-        "Keep".to_string()
+        "Until cleared".to_string()
     } else {
         format!("{s} s")
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn draw_and_interaction_keys_route_to_separate_settings() {
+        assert!(matches!(combo_change(ID_DRAW_KEY_COMBO, "shift".into()), Some(SettingsChange::DrawKey(k)) if k == "shift"));
+        assert!(matches!(combo_change(ID_INTERACT_COMBO, "alt".into()), Some(SettingsChange::InteractKey(k)) if k == "alt"));
     }
 }
 
@@ -1388,7 +1420,7 @@ impl Settings {
                 WINDOW_EX_STYLE(0),
                 PCWSTR(class.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                WS_CAPTION | WS_SYSMENU,
                 x,
                 y,
                 WIN_W,
@@ -1412,8 +1444,8 @@ impl Settings {
         // TCS_TABS|TCS_FOCUSONBUTTONDOWN style bits (0x1004).
         let tab = create_child(
             hwnd, "SysTabControl32", "",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x1004),
-            8, 6, 428, 34, 0, instance,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(0x1004),
+            12, 10, 640, 36, 0, instance,
         )?;
         for (i, label) in TAB_LABELS.iter().enumerate() {
             insert_tab_item(tab, i as u32, label);
@@ -1426,211 +1458,282 @@ impl Settings {
         // v0.10.0: owner-drawn rows (hand-only thumbnail + text); the
         // 32 px height matches `STYLE_ROW_H` so the closed control and
         // the dropdown rows render identically.
+        let style_label = create_child(
+            hwnd, "Static", "Pointer style",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 82, 240, 24, 0, instance,
+        )?;
         let style_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS | CBS_OWNERDRAWFIXED) as u32),
-            28, 64, 300, 32, ID_STYLE_COMBO, instance,
+            32, 108, 388, 36, ID_STYLE_COMBO, instance,
+        )?;
+        let size_label = create_child(
+            hwnd, "Static", "Pointer size",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 168, 240, 24, 0, instance,
         )?;
         let size_track = create_child(
             hwnd, "msctls_trackbar32", "",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(TBS_HORZ | TBS_ENABLE),
-            28, 98, 404, 44, ID_SIZE_TRACK, instance,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_ENABLE),
+            32, 198, 572, 48, ID_SIZE_TRACK, instance,
+        )?;
+        let small_label = create_child(
+            hwnd, "Static", "Small",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 248, 100, 24, 0, instance,
+        )?;
+        let large_label = create_child(
+            hwnd, "Static", "Large",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            548, 248, 76, 24, 0, instance,
         )?;
         let shadow_check = create_child(
-            hwnd, "Button", "Show shadow",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 156, 200, 20, ID_SHADOW_CHECK, instance,
+            hwnd, "Button", "Show a shadow under the hand",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 274, 572, 26, ID_SHADOW_CHECK, instance,
         )?;
         // Full-width row of its own — the label no longer truncates
         // at the window edge.
         let inkbtn_check = create_child(
-            hwnd, "Button", "Show ink button in the toolbar",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 182, 400, 20, ID_INKBTN_CHECK, instance,
+            hwnd, "Button", "Show the ink colour button in the toolbar",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 316, 572, 26, ID_INKBTN_CHECK, instance,
+        )?;
+        let pointer_hint = create_child(
+            hwnd, "Static", "The hand replaces your normal cursor while the pointer is on.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 382, 592, 40, 0, instance,
         )?;
         let pointer_group = create_child(
-            hwnd, "Button", "Pointer",
+            hwnd, "Button", "Appearance",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- Ink tab --------------------------------------------------
         let colour_static = create_child(
-            hwnd, "Static", "Colour",
+            hwnd, "Static", "Ink colour",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 66, 60, 16, 0, instance,
+            32, 90, 160, 24, 0, instance,
         )?;
         let ink_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            96, 64, 220, 24, ID_INK_COMBO, instance,
+            210, 86, 320, 32, ID_INK_COMBO, instance,
         )?;
         let fade_static = create_child(
-            hwnd, "Static", "Fade",
+            hwnd, "Static", "Strokes remain for",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 100, 60, 16, 0, instance,
+            32, 150, 170, 24, 0, instance,
         )?;
         let fade_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            96, 98, 220, 24, ID_FADE_COMBO, instance,
+            210, 146, 320, 32, ID_FADE_COMBO, instance,
         )?;
         let draw_static = create_child(
-            hwnd, "Static", "Draw while holding",
+            hwnd, "Static", "Hold to draw",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 134, 120, 16, 0, instance,
+            32, 210, 170, 24, 0, instance,
         )?;
         let draw_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            156, 132, 200, 24, ID_DRAW_KEY_COMBO, instance,
+            210, 206, 320, 32, ID_DRAW_KEY_COMBO, instance,
+        )?;
+        let ink_hint = create_child(
+            hwnd, "Static",
+            "Hold the draw key and drag to draw. Clear strokes with your clear shortcut or from the tray menu.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 286, 576, 56, 0, instance,
         )?;
         let ink_group = create_child(
-            hwnd, "Button", "Ink",
+            hwnd, "Button", "Drawing",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- Sound tab -------------------------------------------------
+        let sound_label = create_child(
+            hwnd, "Static", "Tap sound",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 88, 240, 24, 0, instance,
+        )?;
         let sound_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            28, 64, 260, 24, ID_SOUND_COMBO, instance,
+            32, 118, 360, 32, ID_SOUND_COMBO, instance,
         )?;
         let hands_check = create_child(
-            hwnd, "Button", "Hand styles",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 98, 200, 20, ID_HANDS_CHECK, instance,
+            hwnd, "Button", "Play a sound when a hand taps",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 182, 576, 26, ID_HANDS_CHECK, instance,
         )?;
         let laser_check = create_child(
-            hwnd, "Button", "Laser dot",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 126, 200, 20, ID_LASER_CHECK, instance,
+            hwnd, "Button", "Play a sound when the laser dot taps",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 224, 576, 26, ID_LASER_CHECK, instance,
+        )?;
+        let sound_hint = create_child(
+            hwnd, "Static", "These switches let you mute either pointer type independently.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 300, 576, 40, 0, instance,
         )?;
         let sound_group = create_child(
-            hwnd, "Button", "Sound",
+            hwnd, "Button", "Tap feedback",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- Hotkeys tab -----------------------------------------------
+        let interact_label = create_child(
+            hwnd, "Static", "Interaction key",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 82, 320, 24, 0, instance,
+        )?;
         let interact_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            28, 64, 200, 24, ID_INTERACT_COMBO, instance,
+            364, 78, 244, 32, ID_INTERACT_COMBO, instance,
         )?;
         let keepshand_check = create_child(
-            hwnd, "Button", "While holding, keep the hand (no normal cursor)",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 98, 400, 20, ID_KEEPHAND_CHECK, instance,
+            hwnd, "Button", "Keep the hand visible while holding this key",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 134, 576, 26, ID_KEEPHAND_CHECK, instance,
         )?;
         let toggle_label = create_child(
             hwnd, "Static",
-            &format!("Turn the pointer on or off: {}", state.toggle_label),
+            "Pointer on or off",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 128, 220, 16, 0, instance,
+            32, 286, 260, 24, 0, instance,
         )?;
         let toggle_btn = create_child(
             hwnd, "Button",
             &format!("Record: {}", state.toggle_label),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            260, 124, 172, 24, ID_TOGGLE_BTN, instance,
+            326, 282, 282, 32, ID_TOGGLE_BTN, instance,
         )?;
         let clear_label = create_child(
             hwnd, "Static",
-            &format!("Clear the drawing: {}", state.clear_label),
+            "Clear the drawing",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 158, 220, 16, 0, instance,
+            32, 330, 260, 24, 0, instance,
         )?;
         let clear_btn = create_child(
             hwnd, "Button",
             &format!("Record: {}", state.clear_label),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            260, 154, 172, 24, ID_CLEAR_BTN, instance,
+            326, 326, 282, 32, ID_CLEAR_BTN, instance,
         )?;
         let shortcut_error = create_child(
             hwnd, "Static", "",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 190, 404, 16, 0, instance,
+            32, 382, 576, 42, 0, instance,
         )?;
         let interact_taps_check = create_child(
-            hwnd, "Button", "Invert: click passes through, hold key to tap",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 214, 400, 20, ID_INTERACT_TAPS_CHECK, instance,
+            hwnd, "Button", "Click through by default; hold the key to tap",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 174, 576, 26, ID_INTERACT_TAPS_CHECK, instance,
         )?;
         // v0.9.3: tap + passthrough — indented under the "Invert" row,
         // same conditional visibility (interact key on + Hotkeys tab).
         let tap_passthrough_check = create_child(
-            hwnd, "Button", "Also tap (with sound) when the click passes through",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            44, 238, 384, 20, ID_TAP_PASSTHROUGH_CHECK, instance,
+            hwnd, "Button", "Also animate and sound taps on clicks that pass through",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            52, 214, 556, 26, ID_TAP_PASSTHROUGH_CHECK, instance,
+        )?;
+        let hotkeys_hint = create_child(
+            hwnd, "Static", "Click a shortcut button, then press its new key combination. Esc cancels.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 250, 576, 24, 0, instance,
         )?;
         let hotkeys_group = create_child(
-            hwnd, "Button", "Hotkeys",
+            hwnd, "Button", "Click behaviour and shortcuts",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- Toolbar (pin styles) tab ---------------------------------
         // v0.10.0: owner-drawn rows (hand-only thumbnail + text;
         // pinned rows keep the "● " prefix from `pin_titles`).
+        let pin_label = create_child(
+            hwnd, "Static", "Choose up to eight styles",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 82, 360, 24, 0, instance,
+        )?;
         let pin_list = create_child(
             hwnd, "ListBox", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_BORDER
                 | WINDOW_STYLE((LBS_NOTIFY | LBS_HASSTRINGS | LBS_OWNERDRAWFIXED) as u32),
-            28, 64, 252, 140, ID_PIN_LIST, instance,
+            32, 112, 384, 220, ID_PIN_LIST, instance,
         )?;
         let pin_reset_btn = create_child(
             hwnd, "Button", "Reset to defaults",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            292, 64, 140, 24, ID_PIN_RESET, instance,
+            438, 112, 186, 32, ID_PIN_RESET, instance,
         )?;
         let pin_hint = create_child(
             hwnd, "Static",
-            "Click a style to pin it to the toolbar (max 8), click it again to unpin.",
+            "Click a style to pin it. Click it again to remove it. A dot marks pinned styles.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            292, 96, 140, 100, 0, instance,
+            438, 166, 186, 126, 0, instance,
         )?;
         // v0.9.3: master switch for the toolbar (default on).
         let toolbar_enabled_check = create_child(
-            hwnd, "Button", "Enable toolbar",
+            hwnd, "Button", "Show the toolbar",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 212, 252, 20, ID_TOOLBAR_ENABLED_CHECK, instance,
+            32, 364, 384, 26, ID_TOOLBAR_ENABLED_CHECK, instance,
         )?;
         let toolbar_group = create_child(
-            hwnd, "Button", "In your toolbar",
+            hwnd, "Button", "Toolbar styles",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- Hands (custom) tab ---------------------------------------
+        let hands_label = create_child(
+            hwnd, "Static", "Imported hands",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 82, 360, 24, 0, instance,
+        )?;
         let hands_list = create_child(
             hwnd, "ListBox", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_BORDER
                 | WINDOW_STYLE((LBS_NOTIFY | LBS_HASSTRINGS) as u32),
-            28, 64, 252, 100, ID_HANDS_LIST, instance,
+            32, 112, 384, 194, ID_HANDS_LIST, instance,
         )?;
         let add_hand = create_child(
-            hwnd, "Button", "Make your own…",
+            hwnd, "Button", "Import PNG…",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            292, 64, 140, 24, ID_ADD_HAND, instance,
+            438, 112, 186, 32, ID_ADD_HAND, instance,
         )?;
         let remove_hand = create_child(
             hwnd, "Button", "Remove",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            292, 96, 140, 24, ID_REMOVE_HAND, instance,
+            438, 156, 186, 32, ID_REMOVE_HAND, instance,
+        )?;
+        let hands_hint = create_child(
+            hwnd, "Static",
+            if state.custom_styles.is_empty() {
+                "No custom hands yet. Import a PNG to add one."
+            } else {
+                "Select a hand in the list to remove it."
+            },
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            438, 216, 186, 74, 0, instance,
         )?;
         let hands_error = create_child(
             hwnd, "Static",
-            "Turn any idea into a hand with ChatGPT or another image tool.",
+            "Use a transparent PNG of one upright hand, with the finger at the top and wrist at the bottom.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 172, 404, 32, 0, instance,
+            32, 328, 592, 48, 0, instance,
         )?;
         // Auto-discovery errors: one line per invalid `hand_*.png` in
         // the assets folder (populated in "Populate from state" below;
@@ -1639,12 +1742,12 @@ impl Settings {
             hwnd, "Static",
             "",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 208, 404, 48, 0, instance,
+            32, 386, 592, 42, 0, instance,
         )?;
         let hands_group = create_child(
-            hwnd, "Button", "Your hands",
+            hwnd, "Button", "Custom hands",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- General / About tab --------------------------------------
@@ -1653,51 +1756,56 @@ impl Settings {
         let about_title =
             format!("TinyHands for Windows — v{}", env!("CARGO_PKG_VERSION"));
         let login_check = create_child(
-            hwnd, "Button", "Start TinyHands when I log in",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            28, 64, 300, 20, ID_LOGIN_CHECK, instance,
+            hwnd, "Button", "Start TinyHands when I sign in to Windows",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            32, 82, 576, 26, ID_LOGIN_CHECK, instance,
         )?;
         let render_static = create_child(
-            hwnd, "Static", "Render mode",
+            hwnd, "Static", "Rendering mode",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 96, 86, 16, 0, instance,
+            32, 142, 166, 24, 0, instance,
         )?;
         let render_combo = create_child(
             hwnd, "ComboBox", "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-            124, 94, 220, 24, ID_RENDER_COMBO, instance,
+            210, 138, 320, 32, ID_RENDER_COMBO, instance,
+        )?;
+        let render_hint = create_child(
+            hwnd, "Static", "Overlay is the standard mode. Live capture displays the desktop behind the pointer.",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 184, 576, 48, 0, instance,
         )?;
         let help_btn = create_child(
-            hwnd, "Button", "Getting started\u{2026}",
+            hwnd, "Button", "Open getting started guide…",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            28, 126, 160, 24, ID_HELP_BTN, instance,
+            32, 246, 260, 32, ID_HELP_BTN, instance,
         )?;
         let about_static = create_child(
             hwnd, "Static", &about_title,
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 158, 404, 16, 0, instance,
+            32, 302, 576, 24, 0, instance,
         )?;
         let license_static = create_child(
-            hwnd, "Static", "MIT License — see LICENSE",
+            hwnd, "Static", "MIT licence · See LICENSE for details",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 178, 404, 16, 0, instance,
+            32, 330, 576, 24, 0, instance,
         )?;
         let reference_static = create_child(
             hwnd, "Static",
-            "A port of the original TinyHand for macOS (github.com/nilbuild/tinyhand)",
+            "Based on TinyHand for macOS by Kamran Ahmed (github.com/nilbuild/tinyhand)",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            28, 198, 404, 16, 0, instance,
+            32, 356, 592, 24, 0, instance,
         )?;
         let reset_btn = create_child(
             hwnd, "Button", "Reset settings",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            28, 226, 140, 24, ID_RESET_BTN, instance,
+            32, 398, 200, 32, ID_RESET_BTN, instance,
         )?;
         let general_group = create_child(
             hwnd, "Button", "General",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_GROUPBOX as u32),
-            12, 44, 436, 216, 0, instance,
+            16, 54, 632, 394, 0, instance,
         )?;
 
         // ---- Populate from state -------------------------------------
@@ -1776,24 +1884,27 @@ impl Settings {
         // Per-tab control lists (padded with invalid handles) — the
         // tab switch shows one list, hides the others.
         let tab_controls: [[HWND; TAB_MAX_CONTROLS]; TAB_COUNT] = [
-            [style_combo, size_track, shadow_check, inkbtn_check,
-             pointer_group, none, none, none, none, none],
+            [style_label, style_combo, size_label, size_track, shadow_check,
+             inkbtn_check, pointer_hint, pointer_group, small_label, large_label],
             [colour_static, ink_combo, fade_static, fade_combo,
-             draw_static, draw_combo, ink_group, none, none, none],
-            [sound_combo, hands_check, laser_check, sound_group,
-             none, none, none, none, none, none],
-            [interact_combo, keepshand_check, toggle_label, toggle_btn,
-             clear_label, clear_btn, shortcut_error, hotkeys_group,
-             none, none],
-            [pin_list, pin_reset_btn, pin_hint, toolbar_group,
-             toolbar_enabled_check, none, none, none, none, none],
-            [hands_list, add_hand, remove_hand, hands_error, hands_group,
-             discovery_errors, none, none, none, none],
-            [login_check, render_static, render_combo, help_btn,
+             draw_static, draw_combo, ink_hint, ink_group, none, none],
+            [sound_label, sound_combo, hands_check, laser_check, sound_hint,
+             sound_group, none, none, none, none],
+            [interact_label, interact_combo, keepshand_check, toggle_label,
+             toggle_btn, clear_label, clear_btn, shortcut_error,
+             hotkeys_hint, hotkeys_group],
+            [pin_label, pin_list, pin_reset_btn, pin_hint, toolbar_group,
+             toolbar_enabled_check, none, none, none, none],
+            [hands_label, hands_list, add_hand, remove_hand, hands_hint,
+             hands_error, hands_group, discovery_errors, none, none],
+            [login_check, render_static, render_combo, render_hint, help_btn,
              about_static, license_static, reference_static, reset_btn,
-             general_group, none],
+             general_group],
         ];
-        let tab_counts: [i32; TAB_COUNT] = [5, 7, 4, 8, 5, 6, 9];
+        let tab_counts: [i32; TAB_COUNT] = [10, 8, 6, 10, 6, 8, 10];
+        crate::ui_font::apply_to_children(hwnd);
+        let _ = unsafe { EnableWindow(tap_passthrough_check, state.interact_taps) };
+        let _ = unsafe { EnableWindow(remove_hand, false) };
         set_tab_visibility(
             &tab_controls,
             &tab_counts,
@@ -1969,6 +2080,7 @@ impl Settings {
             _pin_hint_static: pin_hint,
             _toolbar_group: toolbar_group,
             hands_list,
+            hands_hint_static: hands_hint,
             _add_hand: add_hand,
             _remove_hand: remove_hand,
             _hands_group: hands_group,
@@ -2052,6 +2164,7 @@ impl Settings {
                 Some(WPARAM(if state.interact_taps_passthrough { 1 } else { 0 })),
                 None,
             );
+            let _ = EnableWindow(self.tap_passthrough_check, state.interact_taps);
             // "While holding" + "Invert" + "Tap + passthrough" rows:
             // only while the interact key is active AND the Hotkeys
             // tab is the visible one (all are meaningless without an
@@ -2166,6 +2279,15 @@ impl Settings {
                 &state.custom_styles.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
                 &state.custom_styles.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
             );
+            set_text(
+                self.hands_hint_static,
+                if state.custom_styles.is_empty() {
+                    "No custom hands yet. Import a PNG to add one."
+                } else {
+                    "Select a hand in the list to remove it."
+                },
+            );
+            let _ = EnableWindow(self._remove_hand, false);
             if let Ok(mut m) = COMBO_OPTIONS.lock() {
                 m.insert(
                     ID_HANDS_LIST,
@@ -2185,14 +2307,8 @@ impl Settings {
                     &format!("Record: {}", state.clear_label),
                 );
             }
-            set_text(
-                self.toggle_label_static,
-                &format!("Turn the pointer on or off: {}", state.toggle_label),
-            );
-            set_text(
-                self.clear_label_static,
-                &format!("Clear the drawing: {}", state.clear_label),
-            );
+            set_text(self.toggle_label_static, "Pointer on or off");
+            set_text(self.clear_label_static, "Clear the drawing");
             set_text(
                 self.shortcut_error_static,
                 state.shortcut_error.as_deref().unwrap_or(""),
