@@ -56,9 +56,6 @@ pub struct Prefs {
     /// Interact key for real clicks (reference `interactKey`):
     /// "alt" | "win" | "ctrl" | "off".
     pub interact_key: String,
-    /// Keep the hand visible while the interact key is held
-    /// (reference `interactKeepsHand`).
-    pub interact_keeps_hand: bool,
     /// Inverts the interact key's role (a Windows-port addition; the
     /// reference has only the default behaviour). When true, a bare
     /// click passes straight through to the window below (as if the
@@ -117,7 +114,6 @@ impl Default for Prefs {
             sound_hands: true,
             sound_laser: false,
             interact_key: styles::DEFAULT_INTERACT.to_string(),
-            interact_keeps_hand: false,
             interact_taps: false,
             interact_taps_passthrough: false,
             draw_key: styles::DEFAULT_DRAW_KEY.to_string(),
@@ -248,7 +244,6 @@ mod tests {
         assert!(p.sound_hands);
         assert!(!p.sound_laser);
         assert_eq!(p.interact_key, "alt");
-        assert!(!p.interact_keeps_hand);
         assert!(!p.interact_taps);
         assert!(!p.interact_taps_passthrough);
         assert_eq!(p.draw_key, "shift");

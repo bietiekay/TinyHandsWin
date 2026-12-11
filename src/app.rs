@@ -11,8 +11,8 @@
 //!                  │  mouse up                │ mouse up
 //!                  ▼                          ▼
 //!              ON-IDLE ◀──────────────────────┘
-//!   interact key (Alt) held → INTERACT: real click passes through,
-//!   system cursor visible, hand hidden.
+//!   interact key (Alt) held → INTERACT: real click passes through;
+//!   the hand remains the visible pointer.
 //!   "Interact taps" mode (v0.9, `Prefs::interact_taps`): the role is
 //!   inverted — no key held = real click passthrough, key held = hand
 //!   tap (swallowed).
@@ -48,7 +48,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
     GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, PeekMessageW, RegisterClassW, ShowCursor,
+    GetWindowThreadProcessId, PeekMessageW, RegisterClassW,
     TranslateMessage, WNDCLASSW, WINDOW_EX_STYLE, WS_POPUP, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, GUITHREADINFO,
     PM_REMOVE, WM_HOTKEY, MSG,
@@ -73,6 +73,7 @@ use crate::render::{self, FrameState};
 use crate::settings::{Settings, SettingsChange, SettingsState};
 use crate::sound;
 use crate::styles;
+use crate::system_cursor::{self, SystemCursor};
 use crate::toolbar::{Toolbar, ToolAction, ToolbarState};
 use crate::tray::{Tray, TrayAction, TrayState};
 use crate::types::{self, Pt, Rect};
@@ -87,8 +88,6 @@ const PACE_IDLE_MS: u32 = 50;
 const REVEAL_ON_ACTIVATE_SECS: f64 = 3.0;
 /// Reference: first-run hint stays 10 s.
 const HINT_SECS: f64 = 10.0;
-/// Reference: guard window after an interact (real) click release.
-const INTERACT_GUARD_SECS: f64 = 2.0;
 /// Z-order re-assert cadence while active.
 const Z_ASSERT_SECS: f64 = 0.25;
 
@@ -197,38 +196,6 @@ fn open_menu_rect() -> Option<Rect> {
     Some(Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top))
 }
 
-/// Pure `ShowCursor` counter transition: hide (returns `Some(true)`)
-/// when the count is zero and the cursor should be hidden, re-show
-/// (returns `Some(false)`) when the count is non-zero and the cursor
-/// should be back; `None` when the counter must not move.
-fn cursor_counter_transition(count: i32, want_hidden: bool) -> Option<bool> {
-    if want_hidden && count == 0 {
-        Some(true)
-    } else if !want_hidden && count > 0 {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Pure "should the system cursor be hidden while the pointer is
-/// active" decision. Reference `interactKeepsHand` (NORMAL MODE in
-/// `docs/analysis-mac-reference.md` §2.9): NORMAL MODE — the state
-/// where the native cursor is visible — is only active while
-/// `!drawing && !interactKeepsHand`. With the setting on, the hand
-/// therefore replaces the system cursor in every state: real-click
-/// passthrough, passthrough regions (taskbar / toolbar / open menus)
-/// and the 2 s post-interact guard included. With it off, the cursor
-/// shows for real clicks, passthrough regions and the guard window.
-fn cursor_want_hidden(
-    keeps_hand: bool,
-    real_cursor: bool,
-    over_passthrough: bool,
-    guard_clear: bool,
-) -> bool {
-    keeps_hand || (!real_cursor && !over_passthrough && guard_clear)
-}
-
 /// The active overlay renderer: the GDI+ layered window (default) or the
 /// modern D3D11/Direct2D flip-swap-chain capture mode. Both expose the
 /// same window contract (hwnd / show / reassert / render), so the app
@@ -308,7 +275,6 @@ pub struct App {
     interact: bool,
     pointer_hidden: bool,
     reveal_until: f64,
-    guard_cursor_until: f64,
     last_pose: Option<Pose>,
     last_laser: Option<LaserPose>,
     needs_render: bool,
@@ -319,7 +285,7 @@ pub struct App {
     /// settings Hotkeys card (`None` while healthy).
     shortcut_error: Option<String>,
     quit: bool,
-    cursor_hide_count: i32,
+    cursor: SystemCursor,
     last_z_assert_at: f64,
     last_cursor: Option<Pt>,
     last_move_at: f64,
@@ -444,14 +410,13 @@ impl App {
             interact: false,
             pointer_hidden: false,
             reveal_until: 0.0,
-            guard_cursor_until: 0.0,
             last_pose: None,
             last_laser: None,
             needs_render: false,
             present_err_logged: false,
             shortcut_error: None,
             quit: false,
-            cursor_hide_count: 0,
+            cursor: SystemCursor::new(),
             last_z_assert_at: 0.0,
             last_cursor: None,
             last_move_at: 0.0,
@@ -643,6 +608,9 @@ impl App {
             .set_list_rect(self.settings.as_ref().and_then(|s| s.open_list_rect()));
 
         if !self.active {
+            if self.cursor.is_hidden() {
+                let _ = self.cursor.show();
+            }
             return;
         }
 
@@ -666,25 +634,9 @@ impl App {
             self.interact
         };
 
-        // 3. Cursor management (hide the system cursor while the
-        //    pointer owns the input; show it for real click /
-        //    passthrough — unless `interact_keeps_hand` keeps the hand
-        //    as the pointer instead, reference `interactKeepsHand`:
-        //    with it set the hand replaces the system cursor in EVERY
-        //    state — passthrough regions and the post-interact guard
-        //    included, see `cursor_want_hidden`).
-        let real_cursor = real_click && !self.prefs.interact_keeps_hand;
-        let want_hidden = cursor_want_hidden(
-            self.prefs.interact_keeps_hand,
-            real_cursor,
-            over_passthrough,
-            self.now_guard_clear(now),
-        );
-        self.manage_cursor(want_hidden);
-        // v0.9.1: the hand/laser is always rendered and tracking while
-        // the pointer is active — it is no longer dropped for a real
-        // click, so only the system cursor toggles there (the hand
-        // stays visible and follows the cursor).
+        // 3. The native cursor was made transparent on activation and
+        //    remains so until deactivation, including click-through
+        //    and passthrough regions.
         self.pointer_hidden = false;
 
         // 4. Aim (hand or laser): always tracks the cursor while the
@@ -717,10 +669,6 @@ impl App {
                 || types::mouse_button_down(VK_XBUTTON2.0);
         if real_click {
             // Real click passes through; no tap, no draw.
-            if self.held && !btn_down {
-                // interact release → guard window (reference).
-                self.guard_cursor_until = now + INTERACT_GUARD_SECS;
-            }
             self.held = false;
             self.press_is_real = false;
             self.down_point = None;
@@ -859,40 +807,6 @@ impl App {
         self.ink.is_drawing() || self.arm.is_settling() || self.held
     }
 
-    fn now_guard_clear(&self, now: f64) -> bool {
-        now >= self.guard_cursor_until
-    }
-
-    /// Hide/show the system cursor with a balanced count.
-    // Windows counts `ShowCursor` calls (unlike macOS, visibility is
-    // reference-counted per thread), so a hide/show pair is enough —
-    // no steady-state re-assert is needed.
-    fn manage_cursor(&mut self, want_hidden: bool) {
-        let Some(hide) = cursor_counter_transition(self.cursor_hide_count, want_hidden) else {
-            return;
-        };
-        unsafe {
-            let _ = ShowCursor(!hide);
-        }
-        self.cursor_hide_count = if hide { 1 } else { 0 };
-        // `ShowCursor` is a global reference count: a force-killed run
-        // (taskkill, crash) never runs the balanced `ShowCursor(true)`,
-        // leaving the cursor hidden system-wide. The marker records
-        // that we hold the count, so the next start can self-heal.
-        let marker = paths::cursor_hidden_marker();
-        if hide {
-            if let Some(dir) = marker.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::write(&marker, "1\n").is_err() {
-                log::log("cursor: failed to write the cursor-hidden marker");
-            }
-        } else {
-            let _ = std::fs::remove_file(&marker);
-        }
-        log::log(if hide { "cursor hidden" } else { "cursor shown" });
-    }
-
     fn maybe_tap_sound(&self) {
         let enabled = if self.prefs.pointer_style == "laser" {
             self.prefs.sound_laser
@@ -941,11 +855,9 @@ impl App {
         self.active
     }
 
-    /// True while this run holds the system cursor hidden (the
-    /// `ShowCursor` hide count is non-zero) — the state-level accessor
-    /// for the e2e cursor step.
+    /// True while the standard Windows cursor shapes are transparent.
     pub fn cursor_hidden(&self) -> bool {
-        self.cursor_hide_count > 0
+        self.cursor.is_hidden()
     }
 
     /// True while a (swallowed) button press is held.
@@ -1040,7 +952,6 @@ impl App {
             hook::install(self.hook_shared.clone())?;
             self.hook_installed = true;
         }
-        self.hook_shared.active.store(true, Ordering::SeqCst);
         self.update_interact_hook();
 
         let screen = virtual_screen_rect();
@@ -1067,8 +978,17 @@ impl App {
 
         let now = self.started.elapsed().as_secs_f64();
         let hint_label = self.interact_label();
-        if let Some(r) = self.renderer.as_ref() {
-            r.show()?;
+        if let Err(e) = self.cursor.hide().and_then(|_| {
+            if let Some(r) = self.renderer.as_ref() {
+                r.show()?;
+            }
+            Ok(())
+        }) {
+            let _ = self.cursor.show();
+            self.toolbar = None;
+            self.renderer = None;
+            self.hook_shared.active.store(false, Ordering::SeqCst);
+            return Err(e);
         }
         if let Some(t) = self.toolbar.as_mut() {
             t.show();
@@ -1081,6 +1001,7 @@ impl App {
             }
         }
         self.active = true;
+        self.hook_shared.active.store(true, Ordering::SeqCst);
         self.needs_render = true;
         self.tray_update();
         log::log("pointer activated");
@@ -1109,7 +1030,9 @@ impl App {
         }
         self.toolbar = None;
         self.renderer = None;
-        self.manage_cursor(false);
+        if let Err(e) = self.cursor.show() {
+            log::log(&format!("cursor restore failed: {e}"));
+        }
         self.tray_update();
         log::log("pointer deactivated");
     }
@@ -1433,7 +1356,6 @@ impl App {
             sound_hands: self.prefs.sound_hands,
             sound_laser: self.prefs.sound_laser,
             interact_key: self.prefs.interact_key.clone(),
-            interact_keeps_hand: self.prefs.interact_keeps_hand,
             interact_taps: self.prefs.interact_taps,
             interact_taps_passthrough: self.prefs.interact_taps_passthrough,
             draw_key: self.prefs.draw_key.clone(),
@@ -1581,10 +1503,6 @@ impl App {
                 self.prefs.show_ink_button = b;
                 let _ = self.prefs.save();
                 self.sync_chrome();
-            }
-            SettingsChange::InteractKeepsHand(b) => {
-                self.prefs.interact_keeps_hand = b;
-                let _ = self.prefs.save();
             }
             SettingsChange::InteractTaps(b) => {
                 self.set_interact_taps(b);
@@ -1873,23 +1791,6 @@ impl Drop for App {
     }
 }
 
-/// Re-show a system cursor a killed run left hidden. `ShowCursor` is a
-/// global reference count shared across all apps: a force-killed run
-/// (taskkill, crash) never runs the balanced `ShowCursor(true)`, and
-/// the cursor stays hidden system-wide. The cursor-hidden marker
-/// (written by `manage_cursor` on the unbalanced hide, removed on the
-/// balanced re-show) proves this app held the count, so exactly one
-/// `ShowCursor(true)` restores the balance without touching other
-/// apps' hides.
-fn self_heal_cursor() {
-    let marker = paths::cursor_hidden_marker();
-    if marker.exists() {
-        let _ = unsafe { ShowCursor(true) };
-        let _ = std::fs::remove_file(&marker);
-        log::log("cursor self-heal: previous run ended with the cursor hidden; re-shown");
-    }
-}
-
 /// Run the normal (full) app: single-instance guard + `App::Normal`.
 pub fn run_normal() -> io::Result<()> {
     // Single instance (documented Windows addition).
@@ -1901,7 +1802,7 @@ pub fn run_normal() -> io::Result<()> {
             return Ok(());
         }
     }
-    self_heal_cursor();
+    system_cursor::recover_stale();
     let mut app = App::new(AppMode::Normal)?;
     app.run()
 }
@@ -1937,29 +1838,4 @@ mod tests {
         )));
     }
 
-    #[test]
-    fn cursor_counter_transition_balances_show_cursor() {
-        // The ShowCursor global counter must never be double-decremented
-        // or double-incremented (v0.4 cursor hide/show).
-        assert_eq!(cursor_counter_transition(0, true), Some(true));
-        assert_eq!(cursor_counter_transition(1, true), None);
-        assert_eq!(cursor_counter_transition(1, false), Some(false));
-        assert_eq!(cursor_counter_transition(0, false), None);
-    }
-
-    #[test]
-    fn cursor_want_hidden_follows_reference_interact_keeps_hand() {
-        // Setting on: the hand replaces the system cursor in every
-        // state — passthrough regions and the guard included (the
-        // v0.10.2 fix: NORMAL MODE is gated by !interactKeepsHand in
-        // the reference, so nothing may re-show the native cursor).
-        assert!(cursor_want_hidden(true, false, false, true));
-        assert!(cursor_want_hidden(true, false, true, true));
-        assert!(cursor_want_hidden(true, true, true, false));
-        // Setting off: real click / passthrough / guard show the cursor.
-        assert!(!cursor_want_hidden(false, true, false, true));
-        assert!(!cursor_want_hidden(false, false, true, true));
-        assert!(!cursor_want_hidden(false, false, false, false));
-        assert!(cursor_want_hidden(false, false, false, true));
-    }
 }

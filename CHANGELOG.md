@@ -3,6 +3,23 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.12.0
+
+### Fixed
+
+- The native Windows cursor now disappears across applications as soon
+  as the TinyHands pointer is activated and returns when it is turned
+  off. `ShowCursor` only affected TinyHands' own thread, which left
+  the normal cursor visible over other windows. TinyHands now uses
+  transparent system cursor shapes while active and reloads the user's
+  configured cursor scheme on deactivation.
+- A separate watchdog process restores the cursor scheme if TinyHands
+  crashes or is force-killed. The startup recovery marker remains as a
+  second safeguard.
+- The obsolete "Keep the hand visible" setting was removed. The hand
+  stays visible during click-through, and the native cursor stays
+  hidden for the whole active session.
+
 ## v0.11.0
 
 ### Improved

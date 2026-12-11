@@ -85,12 +85,9 @@ pub fn asset_path(name: &str) -> PathBuf {
 
 /// Cursor-hidden marker
 /// (`%LOCALAPPDATA%\TinyHandsWin\state\cursor-hidden.flag`): written
-/// while this run holds the system cursor hidden, removed on the
-/// balanced re-show. A leftover marker tells the next Normal start to
-/// run the `ShowCursor` self-heal (see `app::run_normal`) — a
-/// force-killed run never runs its balanced `ShowCursor(true)`, and
-/// the global hide counter would otherwise keep the cursor hidden
-/// system-wide.
+/// while this run has installed transparent system cursor shapes and
+/// removed after the user's cursor scheme is reloaded. The watchdog
+/// and the next normal start use a leftover marker for recovery.
 pub fn cursor_hidden_marker() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)

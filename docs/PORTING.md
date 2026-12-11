@@ -275,20 +275,16 @@ setting (default: `overlay`/GDI+).
   app messages therefore use `0x0401` (`WM_APP_ESC_EXIT`) and
   `0x0402` (`WM_APP_SETTINGS_CHANGE`) despite the `WM_APP_` names
   (see `hook.rs`/`app.rs`).
-- **Cursor hiding:** `ShowCursor` is a global reference counter
-  (macOS: display-based) → `app.rs` keeps a balanced hide count;
-  the pure transition `cursor_counter_transition(count,
-  want_hidden)` guarantees exactly one `ShowCursor` call per state
-  change (one hide/show pair suffices — no periodic re-assert).
-  v0.4: the counter is shared by **all** apps; a force-kill
-  (taskkill/crash) skips the balanced `ShowCursor(true)`, leaving
-  the cursor hidden system-wide. Therefore `manage_cursor` writes a
-  marker file
-  (`%LOCALAPPDATA%\TinyHandsWin\state\cursor-hidden.flag`) while
-  hiding and removes it on the balanced re-show; the next normal
-  start (`app::self_heal_cursor`) detects the marker and calls
-  `ShowCursor` exactly once — the own imbalance is corrected,
-  other apps' hides stay untouched.
+- **Cursor hiding (v0.12):** Windows `ShowCursor` maintains a
+  per-thread counter, so it did not hide the cursor when another
+  application owned mouse input. On activation, `system_cursor.rs`
+  installs transparent versions of the standard Windows cursor
+  shapes with `SetSystemCursor`; on deactivation it reloads the
+  user's configured scheme with `SPI_SETCURSORS`. A separate process
+  waits for TinyHands to exit and restores the scheme after a crash
+  or force-kill. A marker at
+  `%LOCALAPPDATA%\TinyHandsWin\state\cursor-hidden.flag` also lets
+  the next normal start recover a stale transparent cursor.
 - **Hotkeys:** default `Ctrl+Alt+H` (toggle), `Ctrl+Alt+X` (clear)
   via `RegisterHotKey` on the main window; reassignable in the
   settings ("Record:" buttons capture a key chord:
@@ -709,10 +705,9 @@ For everyone working on `gdiplus.rs`/`render.rs`/`overlay.rs`:
    registers the default pair on the app's main window itself,
    mirroring the Normal-mode `App::new` path, synthesizes
    Ctrl+Alt+H → the pointer toggles OFF, a second chord toggles
-   it back ON), (12) cursor hide (v0.4 — with the pointer active
-   and the cursor over the desktop, the `ShowCursor` hide count is
-   non-zero), (13) Esc → inactive and the system cursor is
-   re-shown (the hide count is balanced back to zero). Exit code
+   it back ON), (12) cursor hide (the standard Windows arrow draws
+   no pixels while the pointer is active), (13) Esc → inactive and
+   the arrow draws again. Exit code
    **0** = all expectations held, otherwise 1.
 4. **Capture test** (`--capture-test`): the real app in
    `AppMode::Test` with `render_mode = "capture"` **before**

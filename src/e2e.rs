@@ -70,13 +70,10 @@
 //!     harness unregisters afterwards. (The keyboard hook only
 //!     swallows Esc, so the chord reaches the system hotkey while
 //!     the pointer is active.)
-//! 12. **Cursor hide** (v0.4) — with the pointer active and the
-//!     cursor over the desktop (no passthrough region under it), the
-//!     system cursor is hidden: the app's `ShowCursor` hide count is
-//!     non-zero (`cursor_hidden()` true).
+//! 12. **Cursor hide** — while the pointer is active, the standard
+//!     Windows arrow renders no pixels, including over other apps.
 //! 13. **Esc** — synthetic `VK_ESCAPE` down+up → `active = false` and
-//!     the system cursor is re-shown (the hide count is balanced back
-//!     to zero, `cursor_hidden()` false).
+//!     the standard Windows arrow renders pixels again.
 //! 14. **Interact taps mode (v0.9) + v0.9.3 refinements** — the pointer
 //!     is re-activated and `interact_taps` is turned on: the
 //!     click-through contract of step 9 is inverted — a plain click must
@@ -1082,14 +1079,13 @@ pub fn run() -> i32 {
         passed += ok11 as i32;
 
         // ---- [12 cursor hide] -------------------------------------------------
-        // v0.4: while the pointer owns the input and the cursor is over
-        // the desktop (no passthrough region under it), the system
-        // cursor is hidden (the `ShowCursor` hide count is non-zero);
-        // step 13 must observe the balanced re-show after deactivation.
+        // Verify the actual Windows arrow bitmap, not just app state.
+        // The transparency must apply across other applications too.
         send_mouse_move(center.x, center.y);
         app.pump(0.5);
-        let hidden12 = app.cursor_hidden();
-        println!("[12 cursor hide] hidden={hidden12} {}", ok_label(hidden12));
+        let draws12 = crate::system_cursor::normal_cursor_draws_pixels();
+        let hidden12 = app.cursor_hidden() && matches!(draws12, Ok(false));
+        println!("[12 cursor hide] hidden={} arrow_draws={draws12:?} {}", app.cursor_hidden(), ok_label(hidden12));
         passed += hidden12 as i32;
 
         // ---- [13 esc] ---------------------------------------------------------
@@ -1099,9 +1095,10 @@ pub fn run() -> i32 {
         app.pump(0.3);
         let active13 = app.is_active();
         let cursor13 = app.cursor_hidden();
-        let ok13 = !active13 && !cursor13;
+        let draws13 = crate::system_cursor::normal_cursor_draws_pixels();
+        let ok13 = !active13 && !cursor13 && matches!(draws13, Ok(true));
         println!(
-            "[13 esc] active={active13} cursor re-shown={} {}",
+            "[13 esc] active={active13} cursor re-shown={} arrow_draws={draws13:?} {}",
             !cursor13,
             ok_label(ok13)
         );

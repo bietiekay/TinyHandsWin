@@ -60,6 +60,7 @@ pub mod settings;
 pub mod wizard;
 pub mod sound;
 pub mod styles;
+pub mod system_cursor;
 pub mod toolbar;
 pub mod tray;
 pub mod types;

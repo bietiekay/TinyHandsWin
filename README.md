@@ -1,6 +1,6 @@
 # TinyHandsWin
 
-**Version 0.11.0** — the version comes from `version` in
+**Version 0.12.0** — the version comes from `version` in
 [`Cargo.toml`](Cargo.toml) (single source of truth) and is surfaced
 by the app via `CARGO_PKG_VERSION`: the About box in the settings,
 the tray tooltip and the start log line.
@@ -32,9 +32,9 @@ drawing behaviour and the same hotkeys, as a native Windows app
 |---|---|
 | **Tiny-Tap** | Click → the hand "taps" (press animation + tap sound); the click never reaches the app underneath |
 | **Drawing** | Hold **Shift** (the draw key, selectable in settings: Shift/Ctrl/Win/off) and drag → ink stroke (smooth, rounded ends, freeze + fade) — without a held draw key, normal clicks keep their default behaviour (tiny tap or passthrough); Ctrl+Alt+X or Clear wipes everything |
-| **Real click** | Default: Alt (the interact key) + click → the click passes through, the hand stays visible, the system cursor is visible (v0.9.1: the hand is no longer dropped for real clicks); with "Interact taps" mode (v0.9) this is inverted: a bare click passes through and holding the interact key taps; in taps mode an optional "tap + passthrough" (v0.9.3) makes the passing click additionally trigger the hand tap (animation + sound) |
+| **Real click** | Default: Alt (the interact key) + click → the click passes through while the hand remains visible; with "Interact taps" mode (v0.9) this is inverted: a bare click passes through and holding the interact key taps; an optional "tap + passthrough" also animates and sounds the passing click |
 | **Pointer on/off** | ⌃⌥H, tray icon (left click) or the tray menu (both work, the pointer on **or** off — v0.4: two tray-click fixes, see [docs/PORTING.md](docs/PORTING.md) §5) |
-| **System cursor** | While the pointer is active the system cursor is **hidden** (the hand is the pointer); the cursor reappears over taskbar/toolbar, while the interact key is held, and on deactivation (v0.4). Self-heal: if the app was force-killed while the cursor was hidden, the next start automatically restores the `ShowCursor` balance |
+| **System cursor** | The native Windows cursor is hidden across apps for the entire time the TinyHands pointer is active. It returns on deactivation; a watchdog restores it after a crash or force-kill. The user's cursor scheme is reloaded on restoration. |
 | **Esc** | Clear the ink **and** turn the pointer off |
 | **Toolbar** | Bottom-centre: the chosen (pinned) hands + laser, ink colour, tap sound on/off, Exit; fades out, stays within reach visible; can be turned off entirely in Settings → Toolbar ("Enable toolbar", default on, v0.9.3) |
 | **37 pointer styles** | 36 hand styles from the original app + laser dot (default: *Lavender*) |
@@ -45,7 +45,7 @@ drawing behaviour and the same hotkeys, as a native Windows app
 | **Ink colours** | "Match the pointer" (style colour, e.g. `#8754F2`) or fixed: Red/Orange/Yellow/Green/Blue/Purple/White/Black; optional ink button in the toolbar ("Show ink button") |
 | **Fade** | Strokes disappear after 3 s (0 = permanent, 6 s, 10 s selectable) |
 | **Tap sounds** | 6 sounds from the original app: thock, click, pop, wood, boop, squeak |
-| **Interact key** | Alt/Win/Ctrl (or off); "While holding, keep the hand" keeps the hand as the pointer in every state — the system cursor stays hidden while the pointer is on (v0.10.2) |
+| **Interact key** | Alt/Win/Ctrl (or off) selects the modifier for a click that passes through to the app underneath; the hand remains the visible pointer. |
 | **Interact taps mode** (v0.9.0) | Optional invert (Settings → Hotkeys → "Invert: click passes through, hold key to tap"): a bare click passes through as a real click and holding the interact key makes the hand tap instead — the default behaviour is unchanged when it is off; v0.9.3: an additional "Also tap (with sound) when the click passes through" option, and ink drawing works in this mode as in the default mode |
 | **Arm shadow** | Silhouette shadow under arm/hand ("Show shadow") |
 | **Capture mode** | Alternative renderer (Settings → Render mode, default GDI+): D3D11 + Direct2D with a flip swap chain; the fullscreen overlay shows a live-updated desktop capture as background and draws hand, laser and ink on top (CPU composition, single `DrawBitmap` per frame) — details in [docs/PORTING.md](docs/PORTING.md) §3 |
@@ -71,12 +71,12 @@ path (up to 8 levels — dev trees) and then `<cwd>\assets`.
 ### Distribution
 
 Ready-made zips live in the repo root (latest:
-`TinyHandsWin-0.11.0-win64.zip`) with `TinyHandsWin.exe`,
+`TinyHandsWin-0.12.0-win64.zip`) with `TinyHandsWin.exe`,
 `assets/` (37 hand PNGs: the 36 built-ins + the discovered demo asset
 `hand_cat.png`, menubar icons, 6 tap sounds), `LICENSE` and `README.md`.
 Content: unzip and start `TinyHandsWin.exe` — `assets/` sits directly
 next to the EXE and the app finds it via the EXE path without further
-setup. The v0.11.0 distribution zip is produced at release time.
+setup. The v0.12.0 distribution zip is produced at release time.
 
 ## Usage
 
@@ -84,7 +84,7 @@ setup. The v0.11.0 distribution zip is produced at release time.
 |---|---|
 | Click (anywhere) | Tiny-Tap — the hand taps, nothing underneath gets clicked |
 | **Shift** + hold + drag | Draw (draw key selectable in settings; without the key = default behaviour only) |
-| **Alt** + click | Real click (modifier passthrough; system cursor appears, the hand stays visible) |
+| **Alt** + click | Real click (modifier passthrough; the hand stays visible) |
 | **⌃⌥H** → **Ctrl+Alt+H** | Pointer on/off |
 | **⌃⌥X** → **Ctrl+Alt+X** | Clear the drawing |
 | **Esc** | Clear everything + pointer off |

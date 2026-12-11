@@ -1,6 +1,6 @@
 [package]
 name = "tinyhands-win"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Tiny hand on a stick for Windows — native port of the macOS TinyHand reference app"
 license = "MIT"

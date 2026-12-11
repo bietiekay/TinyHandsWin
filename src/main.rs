@@ -25,6 +25,12 @@ fn main() {
         }
         Some("--e2e-test") => tinyhands_win::e2e::run(),
         Some("--capture-test") => tinyhands_win::capture_test::run(),
+        Some("--cursor-watchdog") => {
+            if let Some(pid) = std::env::args().nth(2).and_then(|v| v.parse().ok()) {
+                tinyhands_win::system_cursor::run_watchdog(pid);
+            }
+            0
+        }
         _ => match tinyhands_win::app::run_normal() {
             Ok(()) => 0,
             Err(e) => {

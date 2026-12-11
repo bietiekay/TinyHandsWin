@@ -16,9 +16,7 @@
 //! - **Sound** tab: tap-sound combo (thock/click/pop/wood/boop/
 //!   squeak), "Hand styles" checkbox, "Laser dot" checkbox.
 //! - **Hotkeys** tab: interact-key combo (Alt/Win/Ctrl/Off),
-//!   "While holding, keep the hand" checkbox (reference
-//!   `interactKeepsHand`, visible only while the interact key is on),
-//!   "Invert: click passes through, hold key to tap" checkbox (v0.9
+//!   "Click through by default; hold the key to tap" checkbox (v0.9
 //!   `interact_taps`, same visibility rule),
 //!   and the two reassignable shortcut recorders — "Turn the pointer
 //!   on or off" and "Clear the drawing" buttons capture a key chord
@@ -145,8 +143,6 @@ pub enum SettingsChange {
     SoundHands(bool),
     SoundLaser(bool),
     InteractKey(String),
-    /// "While holding, keep the hand" (reference `interactKeepsHand`).
-    InteractKeepsHand(bool),
     /// "Interact taps" mode (v0.9): invert the interact key's role —
     /// a bare click passes through as a real click, holding the
     /// interact key makes the hand tap.
@@ -203,7 +199,6 @@ pub struct SettingsState {
     pub sound_hands: bool,
     pub sound_laser: bool,
     pub interact_key: String,
-    pub interact_keeps_hand: bool,
     /// "Interact taps" mode (v0.9): bare clicks pass through, a
     /// held interact key taps (see [`SettingsChange::InteractTaps`]).
     pub interact_taps: bool,
@@ -274,7 +269,6 @@ pub struct Settings {
     laser_check: HWND,
     _sound_group: HWND,
     interact_combo: HWND,
-    keepshand_check: HWND,
     interact_taps_check: HWND,
     /// v0.9.3: tap + passthrough checkbox (Hotkeys tab, conditional
     /// visibility like `interact_taps_check`).
@@ -340,7 +334,6 @@ const ID_LASER_CHECK: u16 = 108;
 const ID_INTERACT_COMBO: u16 = 109;
 const ID_RESET_BTN: u16 = 110;
 const ID_INKBTN_CHECK: u16 = 111;
-const ID_KEEPHAND_CHECK: u16 = 112;
 const ID_TOGGLE_BTN: u16 = 113;
 const ID_CLEAR_BTN: u16 = 114;
 const ID_LOGIN_CHECK: u16 = 115;
@@ -400,7 +393,6 @@ struct ChildRegistry {
     hands_check: isize,
     laser_check: isize,
     interact_combo: isize,
-    keepshand_check: isize,
     interact_taps_check: isize,
     tap_passthrough_check: isize,
     toggle_btn: isize,
@@ -840,12 +832,6 @@ unsafe extern "system" fn settings_wnd_proc(
                                 SettingsChange::SoundLaser,
                             )
                         }
-                        ID_KEEPHAND_CHECK => {
-                            push_check_state(
-                                hwin(r.keepshand_check),
-                                SettingsChange::InteractKeepsHand,
-                            )
-                        }
                         ID_INTERACT_TAPS_CHECK => {
                             push_check_state(
                                 hwin(r.interact_taps_check),
@@ -966,15 +952,11 @@ fn query_tab_sel(tab: HWND) -> i32 {
 }
 
 /// Show the controls of tab `current`, hide all the others.
-/// `keepshand` and `interact_taps` additionally follow the interact-key
-/// rule (both rows are only meaningful while the interact key is on:
-/// `keepshand` is reference `interactKeepsHand`; `interact_taps` has no
-/// effect without a key to invert).
+/// Interact options are visible only while an interaction key is set.
 fn set_tab_visibility(
     controls: &[[HWND; TAB_MAX_CONTROLS]; TAB_COUNT],
     counts: &[i32; TAB_COUNT],
     current: i32,
-    keepshand: HWND,
     interact_taps: HWND,
     tap_passthrough: HWND,
     interact_on: bool,
@@ -991,7 +973,7 @@ fn set_tab_visibility(
         }
     }
     let show_kh = current == TAB_HOTKEYS && interact_on;
-    for h in [keepshand, interact_taps, tap_passthrough] {
+    for h in [interact_taps, tap_passthrough] {
         let _ = unsafe {
             ShowWindow(
                 h,
@@ -1603,34 +1585,29 @@ impl Settings {
                 | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
             364, 78, 244, 32, ID_INTERACT_COMBO, instance,
         )?;
-        let keepshand_check = create_child(
-            hwnd, "Button", "Keep the hand visible while holding this key",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            32, 134, 576, 26, ID_KEEPHAND_CHECK, instance,
-        )?;
         let toggle_label = create_child(
             hwnd, "Static",
             "Pointer on or off",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 286, 260, 24, 0, instance,
+            32, 256, 260, 24, 0, instance,
         )?;
         let toggle_btn = create_child(
             hwnd, "Button",
             &format!("Record: {}", state.toggle_label),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            326, 282, 282, 32, ID_TOGGLE_BTN, instance,
+            326, 252, 282, 32, ID_TOGGLE_BTN, instance,
         )?;
         let clear_label = create_child(
             hwnd, "Static",
             "Clear the drawing",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 330, 260, 24, 0, instance,
+            32, 300, 260, 24, 0, instance,
         )?;
         let clear_btn = create_child(
             hwnd, "Button",
             &format!("Record: {}", state.clear_label),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            326, 326, 282, 32, ID_CLEAR_BTN, instance,
+            326, 296, 282, 32, ID_CLEAR_BTN, instance,
         )?;
         let shortcut_error = create_child(
             hwnd, "Static", "",
@@ -1640,19 +1617,19 @@ impl Settings {
         let interact_taps_check = create_child(
             hwnd, "Button", "Click through by default; hold the key to tap",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            32, 174, 576, 26, ID_INTERACT_TAPS_CHECK, instance,
+            32, 134, 576, 26, ID_INTERACT_TAPS_CHECK, instance,
         )?;
         // v0.9.3: tap + passthrough — indented under the "Invert" row,
         // same conditional visibility (interact key on + Hotkeys tab).
         let tap_passthrough_check = create_child(
             hwnd, "Button", "Also animate and sound taps on clicks that pass through",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            52, 214, 556, 26, ID_TAP_PASSTHROUGH_CHECK, instance,
+            52, 174, 556, 26, ID_TAP_PASSTHROUGH_CHECK, instance,
         )?;
         let hotkeys_hint = create_child(
             hwnd, "Static", "Click a shortcut button, then press its new key combination. Esc cancels.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 250, 576, 24, 0, instance,
+            32, 220, 576, 24, 0, instance,
         )?;
         let hotkeys_group = create_child(
             hwnd, "Button", "Click behaviour and shortcuts",
@@ -1849,20 +1826,11 @@ impl Settings {
                 None,
             );
             let _ = SendMessageW(
-                keepshand_check,
-                BM_SETCHECK,
-                Some(WPARAM(if state.interact_keeps_hand { 1 } else { 0 })),
-                None,
-            );
-            let _ = SendMessageW(
                 interact_taps_check,
                 BM_SETCHECK,
                 Some(WPARAM(if state.interact_taps { 1 } else { 0 })),
                 None,
             );
-            // The "while holding" row exists only while the interact
-            // key is active (reference row visibility); the tab logic
-            // (set_tab_visibility) combines that rule with the tab.
             let _ = SendMessageW(
                 login_check,
                 BM_SETCHECK,
@@ -1890,9 +1858,9 @@ impl Settings {
              draw_static, draw_combo, ink_hint, ink_group, none, none],
             [sound_label, sound_combo, hands_check, laser_check, sound_hint,
              sound_group, none, none, none, none],
-            [interact_label, interact_combo, keepshand_check, toggle_label,
-             toggle_btn, clear_label, clear_btn, shortcut_error,
-             hotkeys_hint, hotkeys_group],
+            [interact_label, interact_combo, toggle_label, toggle_btn,
+             clear_label, clear_btn, shortcut_error, hotkeys_hint,
+             hotkeys_group, none],
             [pin_label, pin_list, pin_reset_btn, pin_hint, toolbar_group,
              toolbar_enabled_check, none, none, none, none],
             [hands_label, hands_list, add_hand, remove_hand, hands_hint,
@@ -1901,7 +1869,7 @@ impl Settings {
              about_static, license_static, reference_static, reset_btn,
              general_group],
         ];
-        let tab_counts: [i32; TAB_COUNT] = [10, 8, 6, 10, 6, 8, 10];
+        let tab_counts: [i32; TAB_COUNT] = [10, 8, 6, 9, 6, 8, 10];
         crate::ui_font::apply_to_children(hwnd);
         let _ = unsafe { EnableWindow(tap_passthrough_check, state.interact_taps) };
         let _ = unsafe { EnableWindow(remove_hand, false) };
@@ -1909,7 +1877,6 @@ impl Settings {
             &tab_controls,
             &tab_counts,
             0,
-            keepshand_check,
             interact_taps_check,
             tap_passthrough_check,
             interact_on,
@@ -2013,7 +1980,6 @@ impl Settings {
                 hands_check: hands_check.0 as isize,
                 laser_check: laser_check.0 as isize,
                 interact_combo: interact_combo.0 as isize,
-                keepshand_check: keepshand_check.0 as isize,
                 interact_taps_check: interact_taps_check.0 as isize,
                 tap_passthrough_check: tap_passthrough_check.0 as isize,
                 toggle_btn: toggle_btn.0 as isize,
@@ -2064,7 +2030,6 @@ impl Settings {
             laser_check,
             _sound_group: sound_group,
             interact_combo,
-            keepshand_check,
             interact_taps_check,
             tap_passthrough_check,
             toggle_btn,
@@ -2147,12 +2112,6 @@ impl Settings {
                 None,
             );
             let _ = SendMessageW(
-                self.keepshand_check,
-                BM_SETCHECK,
-                Some(WPARAM(if state.interact_keeps_hand { 1 } else { 0 })),
-                None,
-            );
-            let _ = SendMessageW(
                 self.interact_taps_check,
                 BM_SETCHECK,
                 Some(WPARAM(if state.interact_taps { 1 } else { 0 })),
@@ -2165,7 +2124,7 @@ impl Settings {
                 None,
             );
             let _ = EnableWindow(self.tap_passthrough_check, state.interact_taps);
-            // "While holding" + "Invert" + "Tap + passthrough" rows:
+            // "Invert" + "Tap + passthrough" rows:
             // only while the interact key is active AND the Hotkeys
             // tab is the visible one (all are meaningless without an
             // interact key).
@@ -2173,7 +2132,6 @@ impl Settings {
             let show_kh =
                 self.interact_on && query_tab_sel(self.tab) == TAB_HOTKEYS;
             for h in [
-                self.keepshand_check,
                 self.interact_taps_check,
                 self.tap_passthrough_check,
             ] {
@@ -2367,7 +2325,6 @@ impl Settings {
                 &self.tab_controls,
                 &self.tab_counts,
                 t,
-                self.keepshand_check,
                 self.interact_taps_check,
                 self.tap_passthrough_check,
                 self.interact_on,
