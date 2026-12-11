@@ -211,6 +211,24 @@ fn cursor_counter_transition(count: i32, want_hidden: bool) -> Option<bool> {
     }
 }
 
+/// Pure "should the system cursor be hidden while the pointer is
+/// active" decision. Reference `interactKeepsHand` (NORMAL MODE in
+/// `docs/analysis-mac-reference.md` §2.9): NORMAL MODE — the state
+/// where the native cursor is visible — is only active while
+/// `!drawing && !interactKeepsHand`. With the setting on, the hand
+/// therefore replaces the system cursor in every state: real-click
+/// passthrough, passthrough regions (taskbar / toolbar / open menus)
+/// and the 2 s post-interact guard included. With it off, the cursor
+/// shows for real clicks, passthrough regions and the guard window.
+fn cursor_want_hidden(
+    keeps_hand: bool,
+    real_cursor: bool,
+    over_passthrough: bool,
+    guard_clear: bool,
+) -> bool {
+    keeps_hand || (!real_cursor && !over_passthrough && guard_clear)
+}
+
 /// The active overlay renderer: the GDI+ layered window (default) or the
 /// modern D3D11/Direct2D flip-swap-chain capture mode. Both expose the
 /// same window contract (hwnd / show / reassert / render), so the app
@@ -651,9 +669,17 @@ impl App {
         // 3. Cursor management (hide the system cursor while the
         //    pointer owns the input; show it for real click /
         //    passthrough — unless `interact_keeps_hand` keeps the hand
-        //    as the pointer instead, reference `interactKeepsHand`).
+        //    as the pointer instead, reference `interactKeepsHand`:
+        //    with it set the hand replaces the system cursor in EVERY
+        //    state — passthrough regions and the post-interact guard
+        //    included, see `cursor_want_hidden`).
         let real_cursor = real_click && !self.prefs.interact_keeps_hand;
-        let want_hidden = !real_cursor && !over_passthrough && self.now_guard_clear(now);
+        let want_hidden = cursor_want_hidden(
+            self.prefs.interact_keeps_hand,
+            real_cursor,
+            over_passthrough,
+            self.now_guard_clear(now),
+        );
         self.manage_cursor(want_hidden);
         // v0.9.1: the hand/laser is always rendered and tracking while
         // the pointer is active — it is no longer dropped for a real
@@ -1919,5 +1945,21 @@ mod tests {
         assert_eq!(cursor_counter_transition(1, true), None);
         assert_eq!(cursor_counter_transition(1, false), Some(false));
         assert_eq!(cursor_counter_transition(0, false), None);
+    }
+
+    #[test]
+    fn cursor_want_hidden_follows_reference_interact_keeps_hand() {
+        // Setting on: the hand replaces the system cursor in every
+        // state — passthrough regions and the guard included (the
+        // v0.10.2 fix: NORMAL MODE is gated by !interactKeepsHand in
+        // the reference, so nothing may re-show the native cursor).
+        assert!(cursor_want_hidden(true, false, false, true));
+        assert!(cursor_want_hidden(true, false, true, true));
+        assert!(cursor_want_hidden(true, true, true, false));
+        // Setting off: real click / passthrough / guard show the cursor.
+        assert!(!cursor_want_hidden(false, true, false, true));
+        assert!(!cursor_want_hidden(false, false, true, true));
+        assert!(!cursor_want_hidden(false, false, false, false));
+        assert!(cursor_want_hidden(false, false, false, true));
     }
 }

@@ -45,7 +45,7 @@ drawing behaviour and the same hotkeys, as a native Windows app
 | **Ink colours** | "Match the pointer" (style colour, e.g. `#8754F2`) or fixed: Red/Orange/Yellow/Green/Blue/Purple/White/Black; optional ink button in the toolbar ("Show ink button") |
 | **Fade** | Strokes disappear after 3 s (0 = permanent, 6 s, 10 s selectable) |
 | **Tap sounds** | 6 sounds from the original app: thock, click, pop, wood, boop, squeak |
-| **Interact key** | Alt/Win/Ctrl (or off); "While holding, keep the hand" keeps the hand without the system cursor |
+| **Interact key** | Alt/Win/Ctrl (or off); "While holding, keep the hand" keeps the hand as the pointer in every state — the system cursor stays hidden while the pointer is on (v0.10.2) |
 | **Interact taps mode** (v0.9.0) | Optional invert (Settings → Hotkeys → "Invert: click passes through, hold key to tap"): a bare click passes through as a real click and holding the interact key makes the hand tap instead — the default behaviour is unchanged when it is off; v0.9.3: an additional "Also tap (with sound) when the click passes through" option, and ink drawing works in this mode as in the default mode |
 | **Arm shadow** | Silhouette shadow under arm/hand ("Show shadow") |
 | **Capture mode** | Alternative renderer (Settings → Render mode, default GDI+): D3D11 + Direct2D with a flip swap chain; the fullscreen overlay shows a live-updated desktop capture as background and draws hand, laser and ink on top (CPU composition, single `DrawBitmap` per frame) — details in [docs/PORTING.md](docs/PORTING.md) §3 |

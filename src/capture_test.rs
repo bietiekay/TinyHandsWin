@@ -46,13 +46,10 @@ use crate::e2e;
 use crate::hook;
 use crate::types::Pt;
 
-/// The hand cursor position for the capture steps: the bg window centre
-/// (the e2e geometry, where the measured hand overlap is large — the
-/// hand bbox x[1601..2089] y[533..1079] covers the bg window's right
-/// part, which sits at x[1400..1800] y[390..690] on a 1920×1080
-/// virtual screen).
-const HAND_X: f32 = 1600.0;
-const HAND_Y: f32 = 540.0;
+/// The hand cursor position for the capture steps: the bg window
+/// centre (computed from the live virtual-screen metrics — the hand
+/// overlap measurements follow the bg window wherever the desktop puts
+/// it; the old 1920×1080 constants broke on other resolutions).
 
 /// Run the capture-mode harness; returns the process exit code (0 = pass).
 pub fn run() -> i32 {
@@ -132,9 +129,10 @@ pub fn run() -> i32 {
         }
         passed += ok1 as i32;
 
-        // Place the hand so its right edge overlaps the bg window's
-        // left edge (hand bbox x[961..1449] at this position).
-        e2e::send_mouse_move(HAND_X, HAND_Y);
+        // Place the hand on the bg window centre (the same anchor as
+        // the e2e, so the hand/bg overlap geometry follows the live
+        // virtual-screen metrics).
+        e2e::send_mouse_move(bg_center.x, bg_center.y);
         app.pump(0.4);
 
         // An environmental topmost window (tab previews, automation
@@ -158,15 +156,19 @@ pub fn run() -> i32 {
                 // [2] A bg pixel the hand does not cover must show the
                 // window's own colour through the captured background
                 // (the live desktop under the overlay).
-                let p = e2e::sample_bgr(&cap, sw, 1650, 450);
+                let p = e2e::sample_bgr(&cap, sw, bg_x + 50, bg_y + 60);
                 bg_corner = format!("BGR({},{},{})", p.0, p.1, p.2);
                 ok2 = is_bg(p);
                 // [3] The hand zone on top of the bg window must contain
-                // hand pixels (the D2D arm + hand + shadow): the e2e
-                // measures ~8800 non-bg pixels in this same band.
+                // hand pixels (the D2D arm + hand + shadow): the quadrant
+                // right/below the hand centre, as in the e2e bg step.
                 hand_px = 0;
-                for y in 533..690.min(sh) {
-                    for x in 1600..1800.min(sw) {
+                let zx0 = bg_center.x as i32;
+                let zx1 = (bg_x + e2e::BG_W).min(sw);
+                let zy0 = (bg_center.y as i32 - 10).max(0);
+                let zy1 = (bg_y + e2e::BG_H).min(sh);
+                for y in zy0..zy1 {
+                    for x in zx0..zx1 {
                         if !is_bg(e2e::sample_bgr(&cap, sw, x, y)) {
                             hand_px += 1;
                         }
@@ -180,7 +182,9 @@ pub fn run() -> i32 {
             app.pump(0.3);
         }
         println!(
-            "[2 live bg] px(1650,450)={bg_corner} {}",
+            "[2 live bg] px({},{})={bg_corner} {}",
+            bg_x + 50,
+            bg_y + 60,
             e2e::ok_label(ok2)
         );
         passed += ok2 as i32;
@@ -208,7 +212,7 @@ pub fn run() -> i32 {
                 app.force_render();
             }
             if let Some((sw, _, cap)) = e2e::capture_screen() {
-                let a = e2e::sample_bgr(&cap, sw, 1650, 450);
+                let a = e2e::sample_bgr(&cap, sw, bg_x + 50, bg_y + 60);
                 if is_bg(a) {
                     let t0 = e2e::bg_ticks();
                     app.pump(0.65);
@@ -217,7 +221,7 @@ pub fn run() -> i32 {
                         app.force_render();
                     }
                     if let Some((sw, _, cap)) = e2e::capture_screen() {
-                        let b = e2e::sample_bgr(&cap, sw, 1650, 450);
+                        let b = e2e::sample_bgr(&cap, sw, bg_x + 50, bg_y + 60);
                         let dt = e2e::bg_ticks() - t0;
                         pair = Some((a, b, dt));
                     }

@@ -3,6 +3,36 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.10.2
+
+### Fixed
+
+- **The native Windows cursor was re-shown while the pointer was on
+  with "While holding, keep the hand (no normal cursor)" enabled**
+  (reported issue): the cursor decision respected `interact_keeps_hand`
+  only for the real-click branch — passthrough regions (taskbar, open
+  menus, toolbar) and the 2 s post-interact guard could still re-show
+  the system cursor while the hand was drawn as the pointer (symptom:
+  the cat hand visible next to the native cursor outside the settings
+  window). The reference gates its NORMAL MODE (cursor visible) with
+  `!interactKeepsHand` (`docs/analysis-mac-reference.md` §2.9): with
+  the setting on, no state may re-show the cursor while the pointer is
+  active. The decision now lives in the pure `cursor_want_hidden()`
+  (unit-tested against the reference table): `keeps_hand` short-circuits
+  to hidden; otherwise the previous real-click/passthrough/guard
+  expression applies. Verified live: with the setting on, moving over
+  the taskbar and in/out of the settings window produces no cursor
+  transitions; toggling the pointer off re-shows the cursor as before.
+- **The capture-mode test harness used hardcoded 1920×1080 sample
+  points** (`--capture-test` steps 2/4): the background window is
+  placed from the live virtual-screen metrics, so on any other
+  resolution the harness sampled outside it (steps failed on this
+  machine's 1856×1392 display after a VNC reconnect changed the
+  resolution). The corner sample and the hand zone are now derived
+  from the background rect exactly like the e2e harness
+  (`bg_x + 50, bg_y + 60` + the centre quadrant), so the gate is
+  resolution-independent.
+
 ## v0.10.1
 
 ### Fixed
