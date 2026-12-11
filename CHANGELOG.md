@@ -3,6 +3,22 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.11.0
+
+### Improved
+
+- Settings now use a larger fixed layout, Segoe UI typography, clearer
+  labels and contextual help across all seven tabs. The custom-hands
+  list explains its empty state, dependent options are disabled when
+  unavailable, and resetting settings asks for confirmation.
+- The three first-start pages now present short, task-focused steps
+  with more readable spacing and keyboard-friendly navigation.
+
+### Fixed
+
+- Choosing the draw modifier in Settings now updates the draw key
+  instead of the interaction key.
+
 ## v0.10.2
 
 ### Fixed

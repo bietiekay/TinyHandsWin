@@ -1,6 +1,6 @@
 # TinyHandsWin
 
-**Version 0.10.1** — the version comes from `version` in
+**Version 0.11.0** — the version comes from `version` in
 [`Cargo.toml`](Cargo.toml) (single source of truth) and is surfaced
 by the app via `CARGO_PKG_VERSION`: the About box in the settings,
 the tray tooltip and the start log line.
@@ -50,8 +50,8 @@ drawing behaviour and the same hotkeys, as a native Windows app
 | **Arm shadow** | Silhouette shadow under arm/hand ("Show shadow") |
 | **Capture mode** | Alternative renderer (Settings → Render mode, default GDI+): D3D11 + Direct2D with a flip swap chain; the fullscreen overlay shows a live-updated desktop capture as background and draws hand, laser and ink on top (CPU composition, single `DrawBitmap` per frame) — details in [docs/PORTING.md](docs/PORTING.md) §3 |
 | **Launch at login** | "Start TinyHands when I log in" — HKCU Run key, reconciled at app start |
-| **Getting-started wizard** | First start: a 3-page "what is this / how it works / where to go" window opens automatically (checked exactly once); afterwards anytime via the tray menu ("Help / Getting started") or Settings → General ("Getting started…") |
-| **Settings** | Window with 7 tabs (Pointer, Ink, Sound, Hotkeys, Toolbar, Hands, General): style/size (style combo + "In your toolbar" list show a hand-only thumbnail per row — no rod, v0.10.0), shadow, ink button, ink colour, fade, sound choice, interact key, shortcuts, pinning, custom hands, login, **render mode (overlay/capture)**, "Getting started…", About, Reset |
+| **Getting-started wizard** | First start: three concise pages explain tapping, drawing and personalisation; afterwards available from the tray menu or Settings → General |
+| **Settings** | Seven spacious tabs with Segoe UI text, clearer labels and contextual help for pointer, ink, sound, hotkeys, toolbar, custom hands and general options; includes a confirmation before resetting settings |
 | **Tray icon** | Left click = toggle (after the double-click window), double click = settings, right click = menu (Toggle, Clear, Tap Sound, Settings, Help / Getting started, Quit) |
 
 ## Installation & Build
@@ -71,12 +71,12 @@ path (up to 8 levels — dev trees) and then `<cwd>\assets`.
 ### Distribution
 
 Ready-made zips live in the repo root (latest:
-`TinyHandsWin-0.10.1-win64.zip`) with `TinyHandsWin.exe`,
+`TinyHandsWin-0.11.0-win64.zip`) with `TinyHandsWin.exe`,
 `assets/` (37 hand PNGs: the 36 built-ins + the discovered demo asset
 `hand_cat.png`, menubar icons, 6 tap sounds), `LICENSE` and `README.md`.
 Content: unzip and start `TinyHandsWin.exe` — `assets/` sits directly
 next to the EXE and the app finds it via the EXE path without further
-setup. The v0.10.1 distribution zip is produced at release time.
+setup. The v0.11.0 distribution zip is produced at release time.
 
 ## Usage
 
