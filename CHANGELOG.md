@@ -3,6 +3,36 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.12.1
+
+### Fixed
+
+- **The pointer size slider (Settings → Pointer) never reported a
+  change**: the hand-written `TBM_GETPOS` constant was `1028`
+  (`TBM_SETTIC`, a setter) instead of the correct `WM_USER+0` = `1024`,
+  so reading the slider position returned garbage and no `PointerSize`
+  change ever reached the app — the slider has been dead since the
+  v0.11.0 UI refresh. Trackbar notifications also arrive as
+  `WM_HSCROLL`, which the settings WndProc now handles (the previous
+  `WM_COMMAND` path with custom `TBH_*` codes was a dead end). Verified
+  end-to-end: setting the position and sending `WM_HSCROLL` updates the
+  readout and persists `pointer_size` in `settings.json`.
+
+### Improved (settings dialog)
+
+- **Live value readout for the pointer size**: a "N %" label next to
+  the "Pointer size" label shows the current value; it updates while
+  dragging the slider and on external state syncs.
+- **Toolbar tab**: the pin-list hint moved from a cramped 186 px side
+  column to a full-width row below the list; the "Show the toolbar"
+  checkbox moved below it.
+- **Hands tab**: the hint moved to a full-width row below the list
+  (it refreshes after imports/removals); the PNG-requirements and
+  discovery-error texts shifted down accordingly.
+- **Hotkeys tab**: a "Keyboard shortcuts" section label separates the
+  click-behaviour checkboxes from the shortcut recorders; the recorder
+  hint moved below the recorders.
+
 ## v0.12.0
 
 ### Fixed

@@ -254,6 +254,7 @@ pub struct Settings {
     tab_counts: [i32; TAB_COUNT],
     style_combo: HWND,
     size_track: HWND,
+    size_value: HWND,
     shadow_check: HWND,
     inkbtn_check: HWND,
     _pointer_group: HWND,
@@ -276,6 +277,7 @@ pub struct Settings {
     toggle_btn: HWND,
     clear_btn: HWND,
     _hotkeys_group: HWND,
+    _shortcuts_section: HWND,
     login_check: HWND,
     /// v0.9.3: "Enable toolbar" checkbox (Toolbar tab).
     toolbar_enabled_check: HWND,
@@ -313,8 +315,8 @@ const WIN_H: i32 = 500;
 /// Tab order + the Hotkeys tab index (drives the "while holding" row).
 const TAB_COUNT: usize = 7;
 const TAB_HOTKEYS: i32 = 3;
-/// Max controls on one tab (General tab); lists are padded to this.
-const TAB_MAX_CONTROLS: usize = 10;
+/// Max controls on one tab (Pointer tab); lists are padded to this.
+const TAB_MAX_CONTROLS: usize = 11;
 
 /// Tab labels (tab order).
 const TAB_LABELS: [&str; TAB_COUNT] = [
@@ -350,6 +352,7 @@ const ID_TAP_PASSTHROUGH_CHECK: u16 = 125;
 const ID_TOOLBAR_ENABLED_CHECK: u16 = 126;
 
 const WM_COMMAND: u32 = 0x0111;
+const WM_HSCROLL: u32 = 0x0114;
 
 /// Row height for the owner-drawn rows of the style combo and pin
 /// list (v0.10.0): 32 px leaves room for the 24 px hand-only
@@ -366,7 +369,11 @@ const ODA_DRAWITEMBACKGROUND: u32 = 0;
 // Not bound in windows-rs 0.61.3 — documented winuser.h/comctl32 values
 // (see the module note).
 const SS_LEFT: u32 = 0;
-const TBM_GETPOS: u32 = 1028;
+/// winuser.h/commctrl.h trackbar messages not bound in windows-rs
+/// 0.61.3. `TBM_GETPOS` is `WM_USER+0` — reading it with any other
+/// value (1028 = `TBM_SETTIC`, a setter) silently returns garbage, so
+/// the pointer size slider never reported a change (v0.11.0 UI).
+const TBM_GETPOS: u32 = 1024;
 const TBS_ENABLE: u32 = 1;
 const TBH_TRACKING: u32 = 3;
 const TBSCHEMCHANGETRACKING: u32 = 6;
@@ -384,6 +391,7 @@ const COLOR_HILIGHTTEXT: SYS_COLOR_INDEX = SYS_COLOR_INDEX(15);
 struct ChildRegistry {
     style_combo: isize,
     size_track: isize,
+    size_value: isize,
     shadow_check: isize,
     inkbtn_check: isize,
     ink_combo: isize,
@@ -658,6 +666,18 @@ fn pick_png_file(owner: HWND) -> Option<PathBuf> {
 /// WndProc of the settings window: translate control notifications
 /// into `SettingsChange` values; WM_CLOSE hides (the window stays
 /// alive — the app may reopen it).
+/// Read the pointer-size trackbar, refresh its value readout and
+/// queue the size change (shared by the `WM_HSCROLL` path and the
+/// legacy `WM_COMMAND` tracking path).
+fn push_size_change(reg: &ChildRegistry) {
+    let track = hwin(reg.size_track);
+    let pos = unsafe { SendMessageW(track, TBM_GETPOS, None, None) }.0 as i32;
+    if pos > 0 {
+        set_text(hwin(reg.size_value), &format!("{} %", pos));
+        push_change(SettingsChange::PointerSize(pos as f32 / 100.0));
+    }
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -750,6 +770,20 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         return unsafe { DefWindowProcW(hwnd, msg, w, l) };
     }
+    if msg == WM_HSCROLL {
+        // Trackbar notifications arrive as WM_HSCROLL (lParam = the
+        // trackbar hwnd), not WM_COMMAND — without this branch the
+        // pointer size slider never reports a change.
+        if let Ok(reg) = REGISTRY.lock() {
+            if let Some(r) = reg.as_ref() {
+                if l.0 == r.size_track {
+                    push_size_change(r);
+                    return LRESULT(0);
+                }
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+    }
     if msg == WM_COMMAND {
         let notif = ((w.0 >> 16) & 0xFFFF) as u32;
         // The control id is LOWORD(wparam) for standard
@@ -801,11 +835,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                     }
                 } else if notif == TBH_TRACKING || notif == TBSCHEMCHANGETRACKING {
-                    let track = hwin(r.size_track);
-                    let pos = unsafe { SendMessageW(track, TBM_GETPOS, None, None) }.0 as i32;
-                    if pos > 0 {
-                        push_change(SettingsChange::PointerSize(pos as f32 / 100.0));
-                    }
+                    push_size_change(r);
                 } else if notif == BN_CLICKED {
                     match control_id {
                         ID_SHADOW_CHECK => {
@@ -1471,6 +1501,13 @@ impl Settings {
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
             548, 248, 76, 24, 0, instance,
         )?;
+        // v0.12.1: live value readout next to the "Pointer size"
+        // label — the trackbar alone gives no numeric feedback.
+        let size_value = create_child(
+            hwnd, "Static", "",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            548, 168, 76, 24, 0, instance,
+        )?;
         let shadow_check = create_child(
             hwnd, "Button", "Show a shadow under the hand",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
@@ -1626,10 +1663,17 @@ impl Settings {
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             52, 174, 556, 26, ID_TAP_PASSTHROUGH_CHECK, instance,
         )?;
+        // v0.12.1: section label separating the click-behaviour
+        // checkboxes above from the shortcut recorders below.
+        let shortcuts_section = create_child(
+            hwnd, "Static", "Keyboard shortcuts",
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+            32, 222, 400, 24, 0, instance,
+        )?;
         let hotkeys_hint = create_child(
             hwnd, "Static", "Click a shortcut button, then press its new key combination. Esc cancels.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 220, 576, 24, 0, instance,
+            32, 340, 576, 24, 0, instance,
         )?;
         let hotkeys_group = create_child(
             hwnd, "Button", "Click behaviour and shortcuts",
@@ -1660,13 +1704,13 @@ impl Settings {
             hwnd, "Static",
             "Click a style to pin it. Click it again to remove it. A dot marks pinned styles.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            438, 166, 186, 126, 0, instance,
+            32, 344, 592, 44, 0, instance,
         )?;
         // v0.9.3: master switch for the toolbar (default on).
         let toolbar_enabled_check = create_child(
             hwnd, "Button", "Show the toolbar",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-            32, 364, 384, 26, ID_TOOLBAR_ENABLED_CHECK, instance,
+            32, 404, 384, 26, ID_TOOLBAR_ENABLED_CHECK, instance,
         )?;
         let toolbar_group = create_child(
             hwnd, "Button", "Toolbar styles",
@@ -1704,13 +1748,13 @@ impl Settings {
                 "Select a hand in the list to remove it."
             },
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            438, 216, 186, 74, 0, instance,
+            32, 318, 592, 24, 0, instance,
         )?;
         let hands_error = create_child(
             hwnd, "Static",
             "Use a transparent PNG of one upright hand, with the finger at the top and wrist at the bottom.",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 328, 592, 48, 0, instance,
+            32, 350, 592, 40, 0, instance,
         )?;
         // Auto-discovery errors: one line per invalid `hand_*.png` in
         // the assets folder (populated in "Populate from state" below;
@@ -1719,7 +1763,7 @@ impl Settings {
             hwnd, "Static",
             "",
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 386, 592, 42, 0, instance,
+            32, 396, 592, 42, 0, instance,
         )?;
         let hands_group = create_child(
             hwnd, "Button", "Custom hands",
@@ -1801,6 +1845,10 @@ impl Settings {
                 Some(WPARAM(1)),
                 Some(LPARAM((state.pointer_size * 100.0).round() as isize)),
             );
+            set_text(
+                size_value,
+                &format!("{} %", (state.pointer_size * 100.0).round() as i32),
+            );
             let _ = SendMessageW(
                 shadow_check,
                 BM_SETCHECK,
@@ -1852,24 +1900,25 @@ impl Settings {
         // Per-tab control lists (padded with invalid handles) — the
         // tab switch shows one list, hides the others.
         let tab_controls: [[HWND; TAB_MAX_CONTROLS]; TAB_COUNT] = [
-            [style_label, style_combo, size_label, size_track, shadow_check,
-             inkbtn_check, pointer_hint, pointer_group, small_label, large_label],
+            [style_label, style_combo, size_label, size_track, size_value,
+             shadow_check, inkbtn_check, pointer_hint, pointer_group,
+             small_label, large_label],
             [colour_static, ink_combo, fade_static, fade_combo,
-             draw_static, draw_combo, ink_hint, ink_group, none, none],
+             draw_static, draw_combo, ink_hint, ink_group, none, none, none],
             [sound_label, sound_combo, hands_check, laser_check, sound_hint,
-             sound_group, none, none, none, none],
+             sound_group, none, none, none, none, none],
             [interact_label, interact_combo, toggle_label, toggle_btn,
              clear_label, clear_btn, shortcut_error, hotkeys_hint,
-             hotkeys_group, none],
+             hotkeys_group, shortcuts_section, none],
             [pin_label, pin_list, pin_reset_btn, pin_hint, toolbar_group,
-             toolbar_enabled_check, none, none, none, none],
+             toolbar_enabled_check, none, none, none, none, none],
             [hands_label, hands_list, add_hand, remove_hand, hands_hint,
-             hands_error, hands_group, discovery_errors, none, none],
+             hands_error, hands_group, discovery_errors, none, none, none],
             [login_check, render_static, render_combo, render_hint, help_btn,
              about_static, license_static, reference_static, reset_btn,
-             general_group],
+             general_group, none],
         ];
-        let tab_counts: [i32; TAB_COUNT] = [10, 8, 6, 9, 6, 8, 10];
+        let tab_counts: [i32; TAB_COUNT] = [11, 8, 6, 10, 6, 8, 10];
         crate::ui_font::apply_to_children(hwnd);
         let _ = unsafe { EnableWindow(tap_passthrough_check, state.interact_taps) };
         let _ = unsafe { EnableWindow(remove_hand, false) };
@@ -1971,6 +2020,7 @@ impl Settings {
             *reg = Some(ChildRegistry {
                 style_combo: style_combo.0 as isize,
                 size_track: size_track.0 as isize,
+                size_value: size_value.0 as isize,
                 shadow_check: shadow_check.0 as isize,
                 inkbtn_check: inkbtn_check.0 as isize,
                 ink_combo: ink_combo.0 as isize,
@@ -2015,6 +2065,7 @@ impl Settings {
             tab_counts,
             style_combo,
             size_track,
+            size_value,
             shadow_check,
             inkbtn_check,
             _pointer_group: pointer_group,
@@ -2035,6 +2086,7 @@ impl Settings {
             toggle_btn,
             clear_btn,
             _hotkeys_group: hotkeys_group,
+            _shortcuts_section: shortcuts_section,
             login_check,
             toolbar_enabled_check,
             render_combo,
@@ -2086,6 +2138,10 @@ impl Settings {
                 TBM_SETPOS,
                 Some(WPARAM(1)),
                 Some(LPARAM((state.pointer_size * 100.0).round() as isize)),
+            );
+            set_text(
+                self.size_value,
+                &format!("{} %", (state.pointer_size * 100.0).round() as i32),
             );
             let _ = SendMessageW(
                 self.shadow_check,
