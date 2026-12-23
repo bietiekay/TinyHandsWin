@@ -1227,7 +1227,15 @@ pub fn run() -> i32 {
         app.deactivate();
         app.pump(0.2);
         let mut wizard_ok: Option<bool> = None;
-        match Wizard::create(Rect::new(vsx, vsy, vw, vh)) {
+        let wiz_labels = crate::wizard::WizardLabels {
+            toggle: "Ctrl+Alt+H".into(),
+            clear: "Ctrl+Alt+X".into(),
+            interact: "Ctrl".into(),
+            draw: "Shift".into(),
+            interact_on: true,
+            draw_on: true,
+        };
+        match Wizard::create(Rect::new(vsx, vsy, vw, vh), &wiz_labels) {
             Ok(mut wiz) => {
                 wiz.open();
                 app.pump(0.3);

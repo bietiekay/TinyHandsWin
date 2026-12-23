@@ -50,7 +50,7 @@ drawing behaviour and the same hotkeys, as a native Windows app
 | **Arm shadow** | Silhouette shadow under arm/hand ("Show shadow") |
 | **Capture mode** | Alternative renderer (Settings → Render mode, default GDI+): D3D11 + Direct2D with a flip swap chain; the fullscreen overlay shows a live-updated desktop capture as background and draws hand, laser and ink on top (CPU composition, single `DrawBitmap` per frame) — details in [docs/PORTING.md](docs/PORTING.md) §3 |
 | **Launch at login** | "Start TinyHands when I log in" — HKCU Run key, reconciled at app start |
-| **Getting-started wizard** | First start: three concise pages explain tapping, drawing and personalisation; afterwards available from the tray menu or Settings → General |
+| **Getting-started wizard** | First start: three concise pages explain tapping, drawing and personalisation; afterwards available from the tray menu or Settings → General; v0.12.2: bold step titles with descriptions, and the step texts show your *actual* shortcuts and modifier keys (live-updated when you change them) |
 | **Settings** | Seven spacious tabs with Segoe UI text, clearer labels and contextual help for pointer, ink, sound, hotkeys, toolbar, custom hands and general options; includes a confirmation before resetting settings; v0.12.1: the pointer size slider works again and shows a live "%" readout, hints sit in full-width rows, and the Hotkeys tab has a "Keyboard shortcuts" section |
 | **Tray icon** | Left click = toggle (after the double-click window), double click = settings, right click = menu (Toggle, Clear, Tap Sound, Settings, Help / Getting started, Quit) |
 

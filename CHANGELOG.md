@@ -3,6 +3,27 @@
 All notable changes to TinyHandsWin. The version number follows the
 `version` field in [`Cargo.toml`](Cargo.toml) (single source of truth).
 
+## v0.12.2
+
+### Improved (getting-started wizard UI/UX)
+
+- **The wizard now shows the user's *actual* shortcuts and modifier
+  keys** instead of hardcoded defaults: the toggle/clear recorder
+  labels, the interaction key and the draw key come from the live
+  preferences. Previously the guide told e.g. "press Ctrl+Alt+H" and
+  "hold Alt and click" even when the user had re-recorded both — and
+  "Alt" was wrong whenever the interaction key was Ctrl/Win/off.
+  Disabled features (interaction key off, draw key off) now get
+  explanatory texts instead of instructions that cannot work.
+- **Clear step hierarchy**: each of the nine steps is a bold step
+  title above a description (title font via `ui_font`), replacing the
+  dense numbered text blocks. The three pages are built by one loop
+  instead of three hand-written blocks.
+- **Live refresh**: `Wizard::update_labels` rewrites the step texts
+  from `App::sync_chrome`, so re-recording a shortcut or changing the
+  interaction/draw key updates the open guide immediately (the
+  DrawKey settings change now also triggers `sync_chrome`).
+
 ## v0.12.1
 
 ### Fixed

@@ -53,8 +53,90 @@ const WIN_W: i32 = 640;
 const WIN_H: i32 = 500;
 
 const PAGE_COUNT: usize = 3;
-/// Title and three short instructions on each page.
-const PAGE_MAX_CONTROLS: usize = 4;
+/// One page title + three steps (bold step title + description each).
+const PAGE_MAX_CONTROLS: usize = 7;
+
+/// Page titles (page order).
+const PAGE_TITLES: [&str; PAGE_COUNT] = [
+    "Welcome to TinyHands",
+    "Draw, clear and switch off",
+    "Make it yours",
+];
+
+/// The user's *actual* shortcuts and modifier keys as display labels.
+/// The wizard renders its step texts from these so the guide never
+/// tells defaults the user replaced (v0.12.2).
+pub struct WizardLabels {
+    /// Toggle-pointer shortcut, e.g. "Ctrl+Alt+H".
+    pub toggle: String,
+    /// Clear-drawing shortcut, e.g. "Ctrl+Alt+X".
+    pub clear: String,
+    /// Interaction key label ("Alt"/"Win"/"Ctrl") — used while
+    /// `interact_on`.
+    pub interact: String,
+    /// Draw key label ("Shift"/"Ctrl"/"Win") — used while `draw_on`.
+    pub draw: String,
+    pub interact_on: bool,
+    pub draw_on: bool,
+}
+
+/// Bold step title of one wizard step (page, step — both 0-based).
+fn step_title(page: usize, step: usize, l: &WizardLabels) -> String {
+    match (page, step) {
+        (0, 0) => "Turn on the pointer".to_string(),
+        (0, 1) => "Tap to point something out".to_string(),
+        (0, 2) => {
+            if l.interact_on {
+                "Click through when you need to".to_string()
+            } else {
+                "Click through (interaction key off)".to_string()
+            }
+        }
+        (1, 0) => {
+            if l.draw_on {
+                format!("Draw with {}", l.draw)
+            } else {
+                "Drawing is off".to_string()
+            }
+        }
+        (1, 1) => "Clear the drawing".to_string(),
+        (1, 2) => "Switch off the pointer".to_string(),
+        (2, 0) => "Choose your hand".to_string(),
+        (2, 1) => "Arrange the toolbar".to_string(),
+        _ => "Find this guide again".to_string(),
+    }
+}
+
+/// Description of one wizard step (page, step — both 0-based), built
+/// from the user's actual configuration.
+fn step_desc(page: usize, step: usize, l: &WizardLabels) -> String {
+    match (page, step) {
+        (0, 0) => format!(
+            "Press {} or click the TinyHands tray icon. A small hand follows your cursor.",
+            l.toggle
+        ),
+        (0, 1) => "A normal click animates the hand and plays a sound. The app underneath does not receive the click.".to_string(),
+        (0, 2) => {
+            if l.interact_on {
+                format!("Hold {} and click to interact with the app underneath.", l.interact)
+            } else {
+                "The interaction key is off. Enable it in Settings → Hotkeys to click through with a modifier key.".to_string()
+            }
+        }
+        (1, 0) => {
+            if l.draw_on {
+                format!("Hold {} and drag. Your strokes appear on screen and fade after a moment.", l.draw)
+            } else {
+                "The draw key is set to off. Enable it in Settings → Ink to draw with a modifier key.".to_string()
+            }
+        }
+        (1, 1) => format!("Press {} or choose Clear from the tray menu.", l.clear),
+        (1, 2) => format!("Press {} again. Esc clears the drawing and switches the pointer off.", l.toggle),
+        (2, 0) => "Open Settings from the tray icon to change its style, size, ink colour and tap sound.".to_string(),
+        (2, 1) => "Pin your favourite styles on the Toolbar tab. You can also import a transparent PNG on the Hands tab.".to_string(),
+        _ => "Open Help / Getting started from the tray menu or from Settings → General.".to_string(),
+    }
+}
 
 // Control ids (the CreateWindowExW `hmenu` parameter doubles as the
 // control id for child windows).
@@ -75,6 +157,10 @@ static CLOSED: AtomicBool = AtomicBool::new(false);
 struct ChildRegistry {
     page_controls: [[isize; PAGE_MAX_CONTROLS]; PAGE_COUNT],
     page_counts: [i32; PAGE_COUNT],
+    /// Bold step titles + descriptions (page * 3 + step), for
+    /// `update_labels` — the texts follow the user's configuration.
+    step_titles: [isize; 9],
+    step_descs: [isize; 9],
     counter_static: isize,
     back_btn: isize,
     next_btn: isize,
@@ -266,7 +352,7 @@ pub struct Wizard {
 impl Wizard {
     /// Create the wizard window (hidden) centered on the virtual
     /// screen. No GDI+ is used — plain Button/Static controls.
-    pub fn create(screen: Rect) -> std::io::Result<Wizard> {
+    pub fn create(screen: Rect, labels: &WizardLabels) -> std::io::Result<Wizard> {
         ensure_class()?;
         let instance = hinstance()?;
         let class = wide(CLASS_NAME);
@@ -317,80 +403,43 @@ impl Wizard {
         let text_w = cw - 64;
         let next_x = cw - 32 - 112;
 
-        // ---- Page 1: What TinyHands is --------------------------------
-        let p1_title = create_child(
-            hwnd, "Static", "Welcome to TinyHands",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 24, text_w, 34, 0, instance,
-        )?;
-        let p1_step1 = create_child(
-            hwnd, "Static",
-            "1  Turn on the pointer\nBy default, press Ctrl+Alt+H or click the TinyHands tray icon. A small hand follows your cursor.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 92, text_w, 72, 0, instance,
-        )?;
-        let p1_step2 = create_child(
-            hwnd, "Static",
-            "2  Tap to point something out\nA normal click animates the hand and plays a sound. The app underneath does not receive the click.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 182, text_w, 72, 0, instance,
-        )?;
-        let p1_step3 = create_child(
-            hwnd, "Static",
-            "3  Click through when you need to\nHold Alt and click to interact with the app underneath.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 272, text_w, 72, 0, instance,
-        )?;
-
-        // ---- Page 2: How to use it ------------------------------------
-        let p2_title = create_child(
-            hwnd, "Static", "Draw, clear and switch off",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 24, text_w, 34, 0, instance,
-        )?;
-        let p2_step1 = create_child(
-            hwnd, "Static",
-            "Draw with Shift\nBy default, hold Shift and drag. Your strokes appear on screen and fade after a moment.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 92, text_w, 72, 0, instance,
-        )?;
-        let p2_step2 = create_child(
-            hwnd, "Static",
-            "Clear the drawing\nBy default, press Ctrl+Alt+X or choose Clear from the tray menu.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 182, text_w, 72, 0, instance,
-        )?;
-        let p2_step3 = create_child(
-            hwnd, "Static",
-            "Switch off the pointer\nPress Ctrl+Alt+H again. Esc clears the drawing and switches the pointer off.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 272, text_w, 72, 0, instance,
-        )?;
-
-        // ---- Page 3: Where to go from here ----------------------------
-        let p3_title = create_child(
-            hwnd, "Static", "Make it yours",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 24, text_w, 34, 0, instance,
-        )?;
-        let p3_step1 = create_child(
-            hwnd, "Static",
-            "Choose your hand\nOpen Settings from the tray icon to change its style, size, ink colour and tap sound.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 92, text_w, 72, 0, instance,
-        )?;
-        let p3_step2 = create_child(
-            hwnd, "Static",
-            "Arrange the toolbar\nPin your favourite styles on the Toolbar tab. You can also import a transparent PNG on the Hands tab.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 182, text_w, 72, 0, instance,
-        )?;
-        let p3_step3 = create_child(
-            hwnd, "Static",
-            "Find this guide again\nOpen Help / Getting started from the tray menu or from Settings → General.",
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
-            32, 272, text_w, 72, 0, instance,
-        )?;
+        // ---- Pages: title + three steps each (v0.12.2 rework) --------
+        // Each step is a bold step title above a description; the
+        // texts come from the user's actual configuration so the
+        // guide never shows replaced defaults.
+        let mut page_controls: [[isize; PAGE_MAX_CONTROLS]; PAGE_COUNT] =
+            [[0; PAGE_MAX_CONTROLS]; PAGE_COUNT];
+        let mut step_titles = [0isize; 9];
+        let mut step_descs = [0isize; 9];
+        let mut title_fonts: Vec<HWND> = Vec::new();
+        for page in 0..PAGE_COUNT {
+            let title = create_child(
+                hwnd, "Static", PAGE_TITLES[page],
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+                32, 24, text_w, 34, 0, instance,
+            )?;
+            title_fonts.push(title);
+            page_controls[page][0] = title.0 as isize;
+            for step in 0..3 {
+                let y = 84 + step as i32 * 96;
+                let st = create_child(
+                    hwnd, "Static", &step_title(page, step, labels),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+                    32, y, text_w, 24, 0, instance,
+                )?;
+                let sd = create_child(
+                    hwnd, "Static", &step_desc(page, step, labels),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_LEFT),
+                    32, y + 26, text_w, 48, 0, instance,
+                )?;
+                title_fonts.push(st);
+                let i = page * 3 + step;
+                step_titles[i] = st.0 as isize;
+                step_descs[i] = sd.0 as isize;
+                page_controls[page][1 + step * 2] = st.0 as isize;
+                page_controls[page][2 + step * 2] = sd.0 as isize;
+            }
+        }
 
         // ---- Shared chrome (all pages) --------------------------------
         let counter = create_child(
@@ -417,12 +466,10 @@ impl Wizard {
         // Register the live controls for the WndProc.
         if let Ok(mut reg) = REGISTRY.lock() {
             *reg = Some(ChildRegistry {
-                page_controls: [
-                    [p1_title.0 as isize, p1_step1.0 as isize, p1_step2.0 as isize, p1_step3.0 as isize],
-                    [p2_title.0 as isize, p2_step1.0 as isize, p2_step2.0 as isize, p2_step3.0 as isize],
-                    [p3_title.0 as isize, p3_step1.0 as isize, p3_step2.0 as isize, p3_step3.0 as isize],
-                ],
-                page_counts: [4, 4, 4],
+                page_controls,
+                page_counts: [7, 7, 7],
+                step_titles,
+                step_descs,
                 counter_static: counter.0 as isize,
                 back_btn: back.0 as isize,
                 next_btn: next.0 as isize,
@@ -433,8 +480,8 @@ impl Wizard {
         // Start on page 0: page 1 shown, the others hidden, Back
         // disabled, Next enabled.
         crate::ui_font::apply_to_children(hwnd);
-        for title in [p1_title, p2_title, p3_title] {
-            crate::ui_font::apply(title, true);
+        for t in title_fonts {
+            crate::ui_font::apply(t, true);
         }
         PAGE.store(0, Ordering::SeqCst);
         apply_page(0);
@@ -452,6 +499,28 @@ impl Wizard {
             _next_btn: next,
             _done_btn: done,
         })
+    }
+
+    /// Rewrite the step texts from a new set of labels (the user
+    /// re-recorded a shortcut or changed a modifier key while the
+    /// app was running; the app calls this from `sync_chrome`).
+    pub fn update_labels(&mut self, l: &WizardLabels) {
+        if let Ok(reg) = REGISTRY.lock() {
+            let Some(reg) = reg.as_ref() else { return };
+            for page in 0..PAGE_COUNT {
+                for step in 0..3 {
+                    let i = page * 3 + step;
+                    set_text(
+                        HWND(reg.step_titles[i] as *mut core::ffi::c_void),
+                        &step_title(page, step, l),
+                    );
+                    set_text(
+                        HWND(reg.step_descs[i] as *mut core::ffi::c_void),
+                        &step_desc(page, step, l),
+                    );
+                }
+            }
+        }
     }
 
     /// Show the wizard from page one (topmost, activated).

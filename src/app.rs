@@ -435,7 +435,7 @@ impl App {
                 screen,
                 &app.settings_state(),
             )?);
-            app.wizard = Some(Wizard::create(screen)?);
+            app.wizard = Some(Wizard::create(screen, &app.wizard_labels())?);
             hotkeys::register(app.main_hwnd, &app.prefs.toggle_shortcut, &app.prefs.clear_shortcut);
             // Install the input hooks at startup, not just on first
             // activation: the wheel capture for open settings dropdown
@@ -1303,6 +1303,24 @@ impl App {
         }
     }
 
+    /// The wizard's step texts follow the user's *actual* shortcuts
+    /// and modifier keys (v0.12.2) — never hardcoded defaults.
+    fn wizard_labels(&self) -> crate::wizard::WizardLabels {
+        crate::wizard::WizardLabels {
+            toggle: hotkeys::display_label(&self.prefs.toggle_shortcut),
+            clear: hotkeys::display_label(&self.prefs.clear_shortcut),
+            interact: self.interact_label(),
+            draw: match self.prefs.draw_key.as_str() {
+                "shift" => "Shift".into(),
+                "ctrl" => "Ctrl".into(),
+                "win" => "Win".into(),
+                _ => "Off".into(),
+            },
+            interact_on: self.prefs.interact_key != "off",
+            draw_on: self.prefs.draw_key != "none",
+        }
+    }
+
     fn tray_update(&mut self) {
         if let Some(t) = self.tray.as_mut() {
             t.update(&TrayState { active: self.active });
@@ -1517,6 +1535,7 @@ impl App {
                 self.prefs.draw_key = k;
                 self.prefs.validate();
                 let _ = self.prefs.save();
+                self.sync_chrome();
             }
             SettingsChange::LaunchAtLogin(b) => {
                 self.prefs.launch_at_login = b;
@@ -1714,6 +1733,11 @@ impl App {
         }
         if let Some(s) = self.settings.as_mut() {
             s.update_state(&st);
+        }
+        // The getting-started guide follows shortcut/key changes live.
+        let wl = self.wizard_labels();
+        if let Some(w) = self.wizard.as_mut() {
+            w.update_labels(&wl);
         }
     }
 
